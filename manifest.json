@@ -3,7 +3,7 @@
   "schemaVersion": 1,
   "apiVersion": 2,
   "id": "dev.maxlec.douyin",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "defaultLocale": "zh-Hans",
   "name": {
     "key": "plugin.name",
@@ -131,6 +131,13 @@
         "operations": {
           "negotiate": {}
         }
+      },
+      "flare.datasource.profile/v1": {
+        "operations": {
+          "byId": {},
+          "byHandle": {},
+          "timeline": {}
+        }
       }
     },
     "timelines": [
@@ -143,6 +150,17 @@
         "icon": "Home",
         "display": "List",
         "defaultForNewAccount": true
+      }
+    ],
+    "profileTabs": [
+      {
+        "id": "works",
+        "title": {
+          "key": "profile.works.title",
+          "fallback": "作品"
+        },
+        "icon": "Profile",
+        "display": "Grid"
       }
     ]
   }

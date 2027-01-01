@@ -3338,7 +3338,10 @@
   var HOST = "www.douyin.com";
   var UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
   var FP = "1920|1080|1920|1080|0|0|0|0|0|0|0|0|0|0|0|0|Win32";
-  var CAPABILITIES = { "flare.datasource.timeline/v1": ["page"] };
+  var CAPABILITIES = {
+    "flare.datasource.timeline/v1": ["page"],
+    "flare.datasource.profile/v1": ["byId", "byHandle", "timeline"]
+  };
   var STORE = "douyinFollowing";
   function fail(code, key, message) {
     throw flare.error({ code, message: { key, value: message } });
@@ -3474,12 +3477,12 @@
     if (!user || !str(user.uid || user.id_str)) return void 0;
     return mapProfile(user);
   }
-  function mapProfile(user) {
-    const id = str(user.uid || user.id_str || user.sec_uid);
+  function mapProfile(user, preferSecUid = false) {
     const sec = str(user.sec_uid);
+    const id = preferSecUid && sec ? sec : str(user.uid || user.id_str || sec);
     return {
       key: { id, host: HOST },
-      handle: str(user.unique_id || user.short_id || user.nickname || id),
+      handle: str(user.unique_id || user.short_id || sec || user.nickname || id),
       displayName: str(user.nickname || "\u6296\u97F3\u7528\u6237"),
       avatarUrl: firstUrl(user.avatar_thumb) || firstUrl(user.avatar_larger) || firstUrl(user.avatar_medium),
       description: user.signature ? { format: "plain", value: str(user.signature) } : void 0,
@@ -3579,7 +3582,7 @@
     }
     return {
       key: { id, host: HOST },
-      author: mapProfile(author),
+      author: mapProfile(author, true),
       createdAt: new Date(created || Date.now()).toISOString(),
       content: { format: "plain", value: str(aweme.desc) || "\uFF08\u65E0\u6B63\u6587\uFF09" },
       url: `${ORIGIN}/video/${id}`,
@@ -3629,6 +3632,57 @@
       endReached: next >= users.length
     };
   }
+  async function fetchOtherProfile(secUid, cookies, context) {
+    try {
+      const data = await apiGet("/aweme/v1/web/user/profile/other/", { sec_user_id: secUid, source: "channel_pc_web" }, cookies, context);
+      const user = asObj(data.user) || asObj(data);
+      if (!user || !(user.sec_uid || user.uid || user.id_str)) return void 0;
+      return mapProfile(user, true);
+    } catch {
+      return void 0;
+    }
+  }
+  async function cachedFollowingProfile(identifier, context) {
+    const users = await readFollowing(context.accountId || "local");
+    const hit = users.find((u) => u.id === identifier || u.secUid === identifier || u.name === identifier);
+    if (!hit) return void 0;
+    return {
+      key: { id: hit.secUid, host: HOST },
+      handle: hit.secUid || hit.id,
+      displayName: hit.name || "\u6296\u97F3\u7528\u6237",
+      avatarUrl: hit.avatar,
+      url: `${ORIGIN}/user/${hit.secUid}`
+    };
+  }
+  async function resolveProfile(identifier, context) {
+    const cookies = (await readSession(context)).cookies;
+    let profile = await fetchOtherProfile(identifier, cookies, context);
+    if (!profile) profile = await cachedFollowingProfile(identifier, context);
+    if (!profile) profile = await fetchOtherProfile(identifier, cookies);
+    if (!profile) {
+      const self = await profileSelf(cookies, context).catch(() => void 0);
+      if (self && (self.key.id === identifier || self.handle === identifier)) profile = self;
+    }
+    if (!profile) fail("NotFound", "error.userNotFound", "\u6296\u97F3\u7528\u6237\u4E0D\u5B58\u5728\u6216\u6682\u65F6\u65E0\u6CD5\u8BBF\u95EE");
+    return profile;
+  }
+  async function profileTimelinePage(request, context) {
+    const cookies = (await readSession(context)).cookies;
+    const cursor = request.page.direction === "refresh" ? 0 : parseInt(request.page.cursor || "0", 10) || 0;
+    const data = await apiGet("/aweme/v1/web/aweme/post/", {
+      sec_user_id: request.profile.id,
+      max_cursor: cursor,
+      count: 18,
+      locate_query: "false"
+    }, cookies, context);
+    const posts = arr(data.aweme_list).map(mapPost).filter((p) => Boolean(p));
+    const more = data.has_more === 1 && numeric(data.max_cursor) !== void 0 && numeric(data.max_cursor) !== cursor;
+    return {
+      items: posts.map((post) => ({ type: "post", post })),
+      olderCursor: more ? String(data.max_cursor) : void 0,
+      endReached: !more
+    };
+  }
   defineFlareSocialPlugin({
     login: {
       browser: {
@@ -3669,7 +3723,18 @@
       accountCapabilities: { negotiate: () => ({ capabilities: CAPABILITIES }) },
       timeline: { async page({ page }, context) {
         return timelinePage(page, context);
-      } }
+      } },
+      profile: {
+        async byId(request, context) {
+          return resolveProfile(request.key.id, context);
+        },
+        async byHandle(request, context) {
+          return resolveProfile(request.handle, context);
+        },
+        async timeline(request, context) {
+          return profileTimelinePage(request, context);
+        }
+      }
     }
   });
 })();

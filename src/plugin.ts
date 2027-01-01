@@ -4,7 +4,10 @@ const ORIGIN = "https://www.douyin.com";
 const HOST = "www.douyin.com";
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const FP = "1920|1080|1920|1080|0|0|0|0|0|0|0|0|0|0|0|0|Win32";
-const CAPABILITIES = { "flare.datasource.timeline/v1": ["page"] };
+const CAPABILITIES = {
+  "flare.datasource.timeline/v1": ["page"],
+  "flare.datasource.profile/v1": ["byId", "byHandle", "timeline"],
+};
 const STORE = "douyinFollowing";
 
 type Cookie = { name: string; value: string };
@@ -101,11 +104,11 @@ async function profileSelf(cookies: Cookie[], context?: PluginInvocationContextV
   if (!user || !str(user.uid || user.id_str)) return undefined;
   return mapProfile(user);
 }
-function mapProfile(user: any): ProfileV1 {
-  const id = str(user.uid || user.id_str || user.sec_uid);
+function mapProfile(user: any, preferSecUid = false): ProfileV1 {
   const sec = str(user.sec_uid);
+  const id = preferSecUid && sec ? sec : str(user.uid || user.id_str || sec);
   return {
-    key: { id, host: HOST }, handle: str(user.unique_id || user.short_id || user.nickname || id), displayName: str(user.nickname || "抖音用户"),
+    key: { id, host: HOST }, handle: str(user.unique_id || user.short_id || sec || user.nickname || id), displayName: str(user.nickname || "抖音用户"),
     avatarUrl: firstUrl(user.avatar_thumb) || firstUrl(user.avatar_larger) || firstUrl(user.avatar_medium),
     description: user.signature ? { format: "plain", value: str(user.signature) } : undefined,
     url: sec ? `${ORIGIN}/user/${sec}` : undefined,
@@ -175,7 +178,7 @@ function mapPost(aweme: any): PostV1 | undefined {
     } else if (cover) media = [{ id, type: "image", url: cover, previewUrl: cover, width: numeric(video.width), height: numeric(video.height) }];
   }
   return {
-    key: { id, host: HOST }, author: mapProfile(author), createdAt: new Date(created || Date.now()).toISOString(),
+    key: { id, host: HOST }, author: mapProfile(author, true), createdAt: new Date(created || Date.now()).toISOString(),
     content: { format: "plain", value: str(aweme.desc) || "（无正文）" },
     url: `${ORIGIN}/video/${id}`, detailType: "link", media,
     repliesCount: numeric(aweme.statistics?.comment_count), favouritesCount: numeric(aweme.statistics?.digg_count), repostsCount: numeric(aweme.statistics?.share_count),
@@ -221,6 +224,51 @@ async function timelinePage(page: PageRequestV1, context: PluginInvocationContex
   };
 }
 
+async function fetchOtherProfile(secUid: string, cookies: Cookie[], context?: PluginInvocationContextV1): Promise<ProfileV1 | undefined> {
+  try {
+    const data = await apiGet("/aweme/v1/web/user/profile/other/", { sec_user_id: secUid, source: "channel_pc_web" }, cookies, context);
+    const user = asObj(data.user) || asObj(data);
+    if (!user || !(user.sec_uid || user.uid || user.id_str)) return undefined;
+    return mapProfile(user, true);
+  } catch { return undefined; }
+}
+async function cachedFollowingProfile(identifier: string, context: PluginInvocationContextV1): Promise<ProfileV1 | undefined> {
+  const users = await readFollowing(context.accountId || "local");
+  const hit = users.find((u) => u.id === identifier || u.secUid === identifier || u.name === identifier);
+  if (!hit) return undefined;
+  return {
+    key: { id: hit.secUid, host: HOST }, handle: hit.secUid || hit.id, displayName: hit.name || "抖音用户",
+    avatarUrl: hit.avatar, url: `${ORIGIN}/user/${hit.secUid}`,
+  };
+}
+async function resolveProfile(identifier: string, context: PluginInvocationContextV1): Promise<ProfileV1> {
+  const cookies = (await readSession(context)).cookies;
+  let profile = await fetchOtherProfile(identifier, cookies, context);
+  if (!profile) profile = await cachedFollowingProfile(identifier, context);
+  if (!profile) profile = await fetchOtherProfile(identifier, cookies);
+  if (!profile) {
+    const self = await profileSelf(cookies, context).catch(() => undefined);
+    if (self && (self.key.id === identifier || self.handle === identifier)) profile = self;
+  }
+  if (!profile) fail("NotFound", "error.userNotFound", "抖音用户不存在或暂时无法访问");
+  return profile;
+}
+
+async function profileTimelinePage(request: ProfileTimelineRequestV1, context: PluginInvocationContextV1): Promise<PageV1<TimelineItemV1>> {
+  const cookies = (await readSession(context)).cookies;
+  const cursor = request.page.direction === "refresh" ? 0 : (parseInt(request.page.cursor || "0", 10) || 0);
+  const data = await apiGet("/aweme/v1/web/aweme/post/", {
+    sec_user_id: request.profile.id, max_cursor: cursor, count: 18, locate_query: "false",
+  }, cookies, context);
+  const posts = arr(data.aweme_list).map(mapPost).filter((p): p is PostV1 => Boolean(p));
+  const more = data.has_more === 1 && numeric(data.max_cursor) !== undefined && numeric(data.max_cursor) !== cursor;
+  return {
+    items: posts.map((post) => ({ type: "post", post } as TimelineItemV1)),
+    olderCursor: more ? String(data.max_cursor) : undefined,
+    endReached: !more,
+  };
+}
+
 defineFlareSocialPlugin({
   login: {
     browser: {
@@ -255,5 +303,10 @@ defineFlareSocialPlugin({
   capabilities: {
     accountCapabilities: { negotiate: () => ({ capabilities: CAPABILITIES }) },
     timeline: { async page({ page }, context) { return timelinePage(page, context); } },
+    profile: {
+      async byId(request, context) { return resolveProfile(request.key.id, context); },
+      async byHandle(request, context) { return resolveProfile(request.handle, context); },
+      async timeline(request, context) { return profileTimelinePage(request, context); },
+    },
   },
 });
