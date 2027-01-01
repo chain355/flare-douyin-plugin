@@ -19,8 +19,12 @@ function asObj(v: unknown): Record<string, any> | undefined {
 function arr(v: unknown): any[] { return Array.isArray(v) ? v : []; }
 function str(v: unknown): string { return typeof v === "string" ? v : v == null ? "" : String(v); }
 function firstUrl(v: any): string | undefined {
-  const u = arr(v?.url_list).find((x) => typeof x === "string" && x.startsWith("https://"));
-  return u || undefined;
+  for (const raw of arr(v?.url_list)) {
+    if (typeof raw !== "string" || !raw) continue;
+    const u = raw.startsWith("//") ? "https:" + raw : raw.replace(/^http:\/\//, "https://");
+    if (u.startsWith("https://")) return u;
+  }
+  return undefined;
 }
 function cookiesFromCredential(raw: unknown): Cookie[] {
   const obj = asObj(raw);
@@ -160,9 +164,15 @@ function mapPost(aweme: any): PostV1 | undefined {
   } else {
     const video = asObj(aweme.video) || {};
     const cover = firstUrl(video.cover) || firstUrl(video.origin_cover) || firstUrl(video.dynamic_cover);
-    const play = firstUrl(video.play_addr_h264) || firstUrl(video.play_addr);
-    if (play) media = [{ id, type: "video", url: play, previewUrl: cover, width: numeric(video.width), height: numeric(video.height), durationMillis: numeric(video.duration) }];
-    else if (cover) media = [{ id, type: "image", url: cover, previewUrl: cover, width: numeric(video.width), height: numeric(video.height) }];
+    const bitRates = arr(video.bit_rate).map(asObj).filter(Boolean).sort((a: any, b: any) => (numeric(b?.bit_rate) || 0) - (numeric(a?.bit_rate) || 0));
+    let play = firstUrl(bitRates.find((b: any) => str(b?.format) === "mp4" || !b?.format)?.play_addr) || firstUrl(video.play_addr) || firstUrl(video.play_addr_h264);
+    if (play) {
+      media = [{
+        id, type: "video", url: play, previewUrl: cover, width: numeric(video.width), height: numeric(video.height), durationMillis: numeric(video.duration),
+        // 抖音视频 CDN 校验来源；不带 Referer/UA 时播放器会一直缓冲。
+        customHeaders: { Referer: ORIGIN + "/", "User-Agent": UA },
+      }];
+    } else if (cover) media = [{ id, type: "image", url: cover, previewUrl: cover, width: numeric(video.width), height: numeric(video.height) }];
   }
   return {
     key: { id, host: HOST }, author: mapProfile(author), createdAt: new Date(created || Date.now()).toISOString(),
