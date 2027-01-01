@@ -1,0 +1,242 @@
+import { signDouyinQuery } from "./abogus";
+
+const ORIGIN = "https://www.douyin.com";
+const HOST = "www.douyin.com";
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const FP = "1920|1080|1920|1080|0|0|0|0|0|0|0|0|0|0|0|0|Win32";
+const CAPABILITIES = { "flare.datasource.timeline/v1": ["page"] };
+const STORE = "douyinFollowing";
+
+type Cookie = { name: string; value: string };
+type FollowUser = { id: string; secUid: string; name: string; avatar?: string };
+
+function fail(code: string, key: string, message: string): never {
+  throw flare.error({ code: code as any, message: { key, value: message } } as any);
+}
+function asObj(v: unknown): Record<string, any> | undefined {
+  return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, any>) : undefined;
+}
+function arr(v: unknown): any[] { return Array.isArray(v) ? v : []; }
+function str(v: unknown): string { return typeof v === "string" ? v : v == null ? "" : String(v); }
+function firstUrl(v: any): string | undefined {
+  const u = arr(v?.url_list).find((x) => typeof x === "string" && x.startsWith("https://"));
+  return u || undefined;
+}
+function cookiesFromCredential(raw: unknown): Cookie[] {
+  const obj = asObj(raw);
+  return arr(obj?.cookies).map(asObj).filter(Boolean).map((c: any) => ({ name: str(c.name), value: str(c.value) })).filter((c) => c.name && c.value);
+}
+function cookieValue(cookies: Cookie[], name: string): string {
+  return cookies.find((c) => c.name === name)?.value || "";
+}
+async function readSession(context: PluginInvocationContextV1): Promise<{ cookies: Cookie[] }> {
+  if (context.scope !== "account" || !context.credentialAvailable) return { cookies: [] };
+  try { return { cookies: cookiesFromCredential(await flare.credential.read()) }; } catch { return { cookies: [] }; }
+}
+async function updateCookies(headers: Record<string, string[]>, context: PluginInvocationContextV1): Promise<void> {
+  if (context.scope !== "account" || !context.credentialAvailable) return;
+  try {
+    const updates: Cookie[] = [];
+    for (const [k, vals] of Object.entries(headers || {})) {
+      if (k.toLowerCase() !== "set-cookie") continue;
+      for (const line of vals) {
+        const m = /^([^=;\s]+)=([^;]*)/.exec(line);
+        if (m && m[1] && m[2]) updates.push({ name: m[1], value: m[2] });
+      }
+    }
+    if (!updates.length) return;
+    const existing = cookiesFromCredential(await flare.credential.read());
+    const map = new Map(existing.map((c) => [c.name, c.value]));
+    for (const c of updates) map.set(c.name, c.value);
+    await flare.credential.replace({ cookies: [...map.entries()].map(([name, value]) => ({ name, value })) });
+  } catch { /* best effort */ }
+}
+
+function baseParams(): Record<string, string | number> {
+  return {
+    device_platform: "webapp", aid: "6383", channel: "channel_pc_web", pc_client_type: 1,
+    publish_video_strategy_type: 2, version_code: "290100", version_name: "29.1.0",
+    cookie_enabled: "true", screen_width: 1920, screen_height: 1080,
+    browser_language: "zh-CN", browser_platform: "Win32", browser_name: "Chrome",
+    browser_version: "131.0.0.0", browser_online: "true", engine_name: "Blink",
+    engine_version: "131.0.0.0", os_name: "Windows", os_version: "10", cpu_core_num: 8,
+    device_memory: 8, platform: "PC", downlink: 10, effective_type: "4g", round_trip_time: 100,
+    msToken: "",
+  };
+}
+async function apiGet(path: string, params: Record<string, string | number>, cookies: Cookie[], context?: PluginInvocationContextV1): Promise<Record<string, any>> {
+  const p = { ...baseParams(), ...params };
+  const ms = cookieValue(cookies, "msToken");
+  if (ms) p.msToken = ms; else if (!p.msToken) p.msToken = fakeToken();
+  const { url } = signDouyinQuery(ORIGIN + path, p, UA, FP);
+  const res = await flare.http.request({
+    method: "GET", url, cookies: cookies.map((c) => ({ name: c.name, value: c.value })),
+    headers: { "User-Agent": UA, Referer: ORIGIN + "/", Accept: "application/json, text/plain, */*", "Accept-Language": "zh-CN,zh;q=0.9" },
+    timeoutMillis: 25000,
+  });
+  if (context) await updateCookies(res.headers, context);
+  if (res.status < 200 || res.status >= 300) fail("Remote", "error.http", `抖音请求失败（HTTP ${res.status}）`);
+  if (!res.body.trim()) fail("Remote", "error.empty", "抖音返回空内容，登录态可能已失效");
+  try { return asObj(JSON.parse(res.body)) || {}; } catch { fail("InvalidResponse", "error.json", "抖音响应不是有效 JSON"); }
+  return {};
+}
+function fakeToken(): string {
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  let out = ""; for (let i = 0; i < 128; i++) out += chars[Math.floor(Math.random() * chars.length)]; return out;
+}
+async function profileSelf(cookies: Cookie[], context?: PluginInvocationContextV1): Promise<ProfileV1 | undefined> {
+  const data = await apiGet("/aweme/v1/web/user/profile/self/", {}, cookies, context);
+  const user = asObj(data.user);
+  if (!user || !str(user.uid || user.id_str)) return undefined;
+  return mapProfile(user);
+}
+function mapProfile(user: any): ProfileV1 {
+  const id = str(user.uid || user.id_str || user.sec_uid);
+  const sec = str(user.sec_uid);
+  return {
+    key: { id, host: HOST }, handle: str(user.unique_id || user.short_id || user.nickname || id), displayName: str(user.nickname || "抖音用户"),
+    avatarUrl: firstUrl(user.avatar_thumb) || firstUrl(user.avatar_larger) || firstUrl(user.avatar_medium),
+    description: user.signature ? { format: "plain", value: str(user.signature) } : undefined,
+    url: sec ? `${ORIGIN}/user/${sec}` : undefined,
+    followersCount: numeric(user.follower_count), followingCount: numeric(user.following_count), postsCount: numeric(user.aweme_count),
+  };
+}
+function numeric(v: any): number | undefined { const n = Number(v); return Number.isFinite(n) ? n : undefined; }
+
+async function fetchFollowing(cookies: Cookie[], secUid: string, userId: string): Promise<FollowUser[]> {
+  const users: FollowUser[] = [];
+  const seen = new Set<string>();
+  let offset = 0; let total = 0;
+  for (let page = 0; page < 10; page++) {
+    const data = await apiGet("/aweme/v1/web/user/following/list/", {
+      user_id: userId, sec_user_id: secUid, offset, min_time: 0, max_time: 0, count: 20, source_type: 4, gps_access: 0, address_book_access: 0, is_top: 1,
+    }, cookies);
+    const list = arr(data.followings);
+    for (const raw of list) {
+      const u = asObj(raw); if (!u) continue;
+      const id = str(u.uid || u.sec_uid); const sec = str(u.sec_uid);
+      if (!id || !sec || seen.has(id)) continue; seen.add(id);
+      users.push({ id, secUid: sec, name: str(u.nickname || id), avatar: firstUrl(u.avatar_thumb) || firstUrl(u.avatar_larger) });
+    }
+    total = numeric(data.total) ?? total;
+    if (!list.length || (data.has_more !== undefined && data.has_more !== 1)) break;
+    offset = numeric(data.offset ?? data.min_time) ?? (offset + list.length);
+    if (total && users.length >= total) break;
+  }
+  return users;
+}
+
+async function saveFollowing(owner: string, users: FollowUser[], updatedAt: number): Promise<void> {
+  if (!flare.storage?.open) return;
+  await flare.storage.open(STORE).write({ set: { [owner]: { users, updatedAt } as JsonValue } });
+}
+async function readFollowing(owner: string): Promise<FollowUser[]> {
+  if (!flare.storage?.open) return [];
+  try {
+    const snap = await flare.storage.open(STORE).read();
+    const entry = asObj(snap.values?.[owner]);
+    return arr(entry?.users).map(asObj).filter(Boolean).map((u: any) => ({ id: str(u.id), secUid: str(u.secUid), name: str(u.name), avatar: str(u.avatar) || undefined })).filter((u) => u.id && u.secUid);
+  } catch { return []; }
+}
+
+function mapPost(aweme: any): PostV1 | undefined {
+  const id = str(aweme?.aweme_id); if (!id) return undefined;
+  const author = asObj(aweme.author) || {};
+  const created = (numeric(aweme.create_time) || 0) * 1000;
+  let media: MediaV1[] | undefined;
+  const images = arr(aweme.images).map(asObj).filter(Boolean);
+  if (images.length) {
+    media = images.map((img: any, i: number) => ({
+      id: `${id}-img-${i}`, type: "image" as const, url: firstUrl(img.label_large) || firstUrl(img.origin_cover) || firstUrl(img.url_list) || "",
+      previewUrl: firstUrl(img.label_large) || firstUrl(img.origin_cover), width: numeric(img.width), height: numeric(img.height),
+    })).filter((m) => m.url);
+  } else {
+    const video = asObj(aweme.video) || {};
+    const cover = firstUrl(video.cover) || firstUrl(video.origin_cover) || firstUrl(video.dynamic_cover);
+    const play = firstUrl(video.play_addr_h264) || firstUrl(video.play_addr);
+    if (play) media = [{ id, type: "video", url: play, previewUrl: cover, width: numeric(video.width), height: numeric(video.height), durationMillis: numeric(video.duration) }];
+    else if (cover) media = [{ id, type: "image", url: cover, previewUrl: cover, width: numeric(video.width), height: numeric(video.height) }];
+  }
+  return {
+    key: { id, host: HOST }, author: mapProfile(author), createdAt: new Date(created || Date.now()).toISOString(),
+    content: { format: "plain", value: str(aweme.desc) || "（无正文）" },
+    url: `${ORIGIN}/video/${id}`, detailType: "link", media,
+    repliesCount: numeric(aweme.statistics?.comment_count), favouritesCount: numeric(aweme.statistics?.digg_count), repostsCount: numeric(aweme.statistics?.share_count),
+  };
+}
+
+async function fetchAuthorPosts(user: FollowUser, cookies: Cookie[]): Promise<PostV1[]> {
+  try {
+    const data = await apiGet("/aweme/v1/web/aweme/post/", { sec_user_id: user.secUid, max_cursor: 0, count: 3, locate_query: "false" }, cookies);
+    return arr(data.aweme_list).map(mapPost).filter((p): p is PostV1 => Boolean(p));
+  } catch { return []; }
+}
+
+async function timelinePage(page: PageRequestV1, context: PluginInvocationContextV1): Promise<PageV1<TimelineItemV1>> {
+  const owner = context.accountId || "local";
+  const cookies = (await readSession(context)).cookies;
+  let users = await readFollowing(owner);
+  if (!users.length) {
+    // 首次刷新时拉取一次关注列表并写入本地；之后只从本地列表刷新作品。
+    try {
+      const profile = await profileSelf(cookies, context);
+      if (profile) {
+        const secUid = String((profile.url || "").split("/user/")[1] || "");
+        if (secUid) {
+          users = await fetchFollowing(cookies, secUid, profile.key.id);
+          if (users.length) await saveFollowing(owner, users, Date.now()).catch(() => undefined);
+        }
+      }
+    } catch { /* keep empty */ }
+  }
+  if (!users.length) return { items: [], endReached: true };
+  const batch = Math.max(1, Math.min(page.limit || 8, 10));
+  const start = page.direction === "older" ? Math.max(0, parseInt(page.cursor || "0", 10) || 0) : 0;
+  const slice = users.slice(start, start + batch);
+  const posts: PostV1[] = [];
+  for (const user of slice) posts.push(...await fetchAuthorPosts(user, cookies));
+  posts.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  const next = start + slice.length;
+  return {
+    items: posts.map((post) => ({ type: "post", post } as TimelineItemV1)),
+    olderCursor: next < users.length ? String(next) : undefined,
+    endReached: next >= users.length,
+  };
+}
+
+defineFlareSocialPlugin({
+  login: {
+    browser: {
+      begin() { return { type: "webCookie", startUrl: ORIGIN + "/" }; },
+      async check(request, context) {
+        const probe = context.origin + "/";
+        const rawCookies = request.cookies.cookies.filter((c) => c.value && (c.sourceUrl === probe || c.sourceUrl.startsWith(context.origin)));
+        const cookies = rawCookies.map(({ name, value }) => ({ name, value }));
+        if (!cookieValue(cookies, "sessionid") && !cookieValue(cookies, "sessionid_ss")) return { type: "pending" };
+        const profile = await profileSelf(cookies, context);
+        if (!profile) return { type: "pending" };
+        const cookieMap = new Map<string, string>();
+        for (const c of cookies) cookieMap.set(c.name, c.value);
+        try {
+          const secUid = String((profile.url || "").split("/user/")[1] || "");
+          if (secUid) {
+            const following = await fetchFollowing([...cookieMap.entries()].map(([name, value]) => ({ name, value })), secUid, profile.key.id);
+            if (following.length) await saveFollowing(profile.key.id, following, Date.now());
+          }
+        } catch { /* 登录已成功，关注列表留待首次刷新补拉 */ }
+        return {
+          type: "success",
+          value: {
+            accountId: profile.key.id, origin: context.origin,
+            credential: { cookies: [...cookieMap.entries()].map(([name, value]) => ({ name, value })) },
+            profile, capabilities: CAPABILITIES,
+          },
+        };
+      },
+    },
+  },
+  capabilities: {
+    accountCapabilities: { negotiate: () => ({ capabilities: CAPABILITIES }) },
+    timeline: { async page({ page }, context) { return timelinePage(page, context); } },
+  },
+});
