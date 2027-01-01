@@ -7,6 +7,9 @@ const FP = "1920|1080|1920|1080|0|0|0|0|0|0|0|0|0|0|0|0|Win32";
 const CAPABILITIES = {
   "flare.datasource.timeline/v1": ["page"],
   "flare.datasource.profile/v1": ["byId", "byHandle", "timeline"],
+  "flare.datasource.post/v1": ["detail", "context"],
+  "flare.datasource.relation/v1": ["state", "mutate"],
+  "flare.datasource.search/v1": ["searchPage"],
 };
 const STORE = "douyinFollowing";
 
@@ -180,7 +183,7 @@ function mapPost(aweme: any): PostV1 | undefined {
   return {
     key: { id, host: HOST }, author: mapProfile(author, true), createdAt: new Date(created || Date.now()).toISOString(),
     content: { format: "plain", value: str(aweme.desc) || "（无正文）" },
-    url: `${ORIGIN}/video/${id}`, detailType: "link", media,
+    url: `${ORIGIN}/video/${id}`, media,
     repliesCount: numeric(aweme.statistics?.comment_count), favouritesCount: numeric(aweme.statistics?.digg_count), repostsCount: numeric(aweme.statistics?.share_count),
   };
 }
@@ -269,6 +272,132 @@ async function profileTimelinePage(request: ProfileTimelineRequestV1, context: P
   };
 }
 
+function mapComment(awemeId: string, raw: any, parentId?: string): PostV1 | undefined {
+  const c = asObj(raw); if (!c) return undefined;
+  const cid = str(c.cid || c.comment_id); if (!cid) return undefined;
+  const user = asObj(c.user) || {};
+  const avatar = firstUrl(user.avatar_thumb) || firstUrl(user.avatar_larger) || firstUrl(user.avatar_medium);
+  const authorId = str(user.sec_uid || user.uid || user.unique_id);
+  const created = (numeric(c.create_time) || 0) * 1000;
+  return {
+    key: { id: `${awemeId}-c${cid}`, host: HOST },
+    author: authorId ? {
+      key: { id: str(user.sec_uid) || authorId, host: HOST }, handle: str(user.unique_id || user.sec_uid || authorId),
+      displayName: str(user.nickname || "抖音用户"), avatarUrl: avatar, url: user.sec_uid ? `${ORIGIN}/user/${str(user.sec_uid)}` : undefined,
+    } : undefined,
+    createdAt: new Date(created || Date.now()).toISOString(),
+    content: { format: "plain", value: str(c.text) || "（无内容）" },
+    replyTo: { id: parentId || awemeId, host: HOST },
+  };
+}
+async function fetchComments(awemeId: string, cursor: string, cookies: Cookie[], context?: PluginInvocationContextV1): Promise<{ items: PostV1[]; cursor: string; hasMore: boolean; total?: number }> {
+  try {
+    const data = await apiGet("/aweme/v1/web/comment/list/", {
+      aweme_id: awemeId, cursor: cursor || "0", count: 20, item_type: 0, cut_version: 1, rc_total: 0,
+    }, cookies, context);
+    const list = arr(data.comments);
+    const items: PostV1[] = [];
+    for (const raw of list) {
+      const root = mapComment(awemeId, raw); if (root) items.push(root);
+      const rootId = str(asObj(raw)?.cid);
+      for (const sub of arr(asObj(raw)?.reply_comment)) {
+        const reply = mapComment(awemeId, sub, `${awemeId}-c${rootId}`); if (reply) items.push(reply);
+      }
+    }
+    const next = str(data.cursor);
+    const hasMore = data.has_more === 1 && Boolean(next) && next !== cursor && items.length > 0;
+    return { items, cursor: next, hasMore, total: numeric(data.total ?? asObj(list[0])?.reply_comment_total) };
+  } catch { return { items: [], cursor: "", hasMore: false }; }
+}
+async function postDetailPage(id: string, context: PluginInvocationContextV1): Promise<TimelinePostV1> {
+  const cookies = (await readSession(context)).cookies;
+  const data = await apiGet("/aweme/v1/web/aweme/detail/", { aweme_id: id }, cookies, context);
+  const aweme = asObj(data.aweme_detail) || asObj(data.aweme);
+  const post = aweme ? mapPost(aweme) : undefined;
+  if (!post) fail("NotFound", "error.postNotFound", "抖音作品不存在或暂时无法访问");
+  let preview: ReplyPreviewV1 | undefined;
+  if ((numeric(aweme?.statistics?.comment_count) || 0) > 0) {
+    const comments = await fetchComments(id, "", cookies, context);
+    if (comments.items.length) {
+      preview = { items: comments.items.slice(0, 8), totalCount: numeric(aweme?.statistics?.comment_count) || comments.items.length };
+    }
+  }
+  return { post, presentation: preview ? { replyPreview: preview } : undefined };
+}
+async function postContextPage(id: string, page: PageRequestV1, context: PluginInvocationContextV1): Promise<PageV1<TimelineItemV1>> {
+  const cookies = (await readSession(context)).cookies;
+  const cursor = page.direction === "refresh" ? "0" : (str(page.cursor) || "0");
+  const result = await fetchComments(id, cursor, cookies, context);
+  return {
+    items: result.items.map((post) => ({ type: "post", post } as TimelineItemV1)),
+    olderCursor: result.hasMore ? result.cursor : undefined,
+    endReached: !result.hasMore,
+  };
+}
+async function relationState(key: EntityKeyV1, context: PluginInvocationContextV1): Promise<RelationV1> {
+  const users = await readFollowing(context.accountId || "local");
+  return { profileKey: key, following: users.some((u) => u.id === key.id || u.secUid === key.id) };
+}
+async function relationMutate(request: MutationRequestV1, context: PluginInvocationContextV1): Promise<RelationMutationResultV1> {
+  const key = request.key;
+  if (request.action !== "Follow" && request.action !== "Unfollow") fail("Unsupported", "error.unsupported", "暂不支持该操作");
+  const owner = context.accountId || "local";
+  const users = await readFollowing(owner);
+  const exists = users.some((u) => u.id === key.id || u.secUid === key.id);
+  if (request.action === "Follow") {
+    if (!exists) await saveFollowing(owner, [...users, { id: key.id, secUid: key.id, name: key.id }], Date.now());
+  } else if (exists) {
+    await saveFollowing(owner, users.filter((u) => u.id !== key.id && u.secUid !== key.id), Date.now());
+  }
+  return { type: "updatedRelation", relation: { profileKey: key, following: request.action === "Follow" } };
+}
+async function searchPage(request: SearchPageRequestV1, context: PluginInvocationContextV1): Promise<PageV1<TimelineItemV1 | ProfileV1>> {
+  const cookies = (await readSession(context)).cookies;
+  const keyword = str(request.query).trim();
+  if (!keyword) return { items: [], endReached: true };
+  const offset = request.page.direction === "refresh" ? 0 : Math.max(0, parseInt(str(request.page.cursor) || "0", 10) || 0);
+  if (request.tabId === "users") {
+    try {
+      const data = await apiGet("/aweme/v1/web/discover/search/", {
+        search_channel: "aweme_user_web", keyword, type: 1, count: 20, offset,
+        search_source: "normal_search", query_correct_type: 1, is_filter_search: 0,
+      }, cookies, context);
+      const rawUsers = arr(data.user_list).map((item) => asObj(item)?.user_info || asObj(item)?.user || asObj(item)).filter(Boolean);
+      const seen = new Set<string>();
+      const items: ProfileV1[] = [];
+      for (const u of rawUsers) {
+        const mapped = mapProfile(u, true);
+        if (!mapped.key.id || seen.has(mapped.key.id)) continue;
+        seen.add(mapped.key.id); items.push(mapped);
+      }
+      const hasMore = data.has_more === 1 && rawUsers.length > 0;
+      return { items, olderCursor: hasMore ? String(offset + rawUsers.length) : undefined, endReached: !hasMore };
+    } catch { return { items: [], endReached: true }; }
+  }
+  try {
+    const data = await apiGet("/aweme/v1/web/general/search/single/", {
+      search_channel: "aweme_video_web", keyword, offset, count: 10,
+      search_source: "normal_search", query_correct_type: 1, is_filter_search: 0,
+    }, cookies, context);
+    const rawItems = arr(data.data).map((item) => {
+      const obj = asObj(item);
+      return asObj(obj?.aweme_info) || (obj && str(obj.aweme_id) ? obj : undefined);
+    }).filter(Boolean);
+    const seen = new Set<string>();
+    const posts: PostV1[] = [];
+    for (const raw of rawItems) {
+      const post = mapPost(raw);
+      if (!post || seen.has(post.key.id)) continue;
+      seen.add(post.key.id); posts.push(post);
+    }
+    const hasMore = data.has_more === 1 && rawItems.length > 0;
+    return {
+      items: posts.map((post) => ({ type: "post", post } as TimelineItemV1)),
+      olderCursor: hasMore ? String(offset + rawItems.length) : undefined, endReached: !hasMore,
+    };
+  } catch { return { items: [], endReached: true }; }
+}
+
 defineFlareSocialPlugin({
   login: {
     browser: {
@@ -307,6 +436,17 @@ defineFlareSocialPlugin({
       async byId(request, context) { return resolveProfile(request.key.id, context); },
       async byHandle(request, context) { return resolveProfile(request.handle, context); },
       async timeline(request, context) { return profileTimelinePage(request, context); },
+    },
+    post: {
+      async detail(request, context) { return postDetailPage(request.key.id, context); },
+      async context(request, context) { return postContextPage(request.key.id, request.page, context); },
+    },
+    relation: {
+      async state(request, context) { return relationState(request.key, context); },
+      async mutate(request, context) { return relationMutate(request, context); },
+    },
+    search: {
+      async searchPage(request, context) { return searchPage(request, context); },
     },
   },
 });

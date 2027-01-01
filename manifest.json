@@ -3,7 +3,7 @@
   "schemaVersion": 1,
   "apiVersion": 2,
   "id": "dev.maxlec.douyin",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "defaultLocale": "zh-Hans",
   "name": {
     "key": "plugin.name",
@@ -138,6 +138,31 @@
           "byHandle": {},
           "timeline": {}
         }
+      },
+      "flare.datasource.post/v1": {
+        "operations": {
+          "detail": {},
+          "context": {}
+        }
+      },
+      "flare.datasource.relation/v1": {
+        "operations": {
+          "state": {},
+          "mutate": {}
+        },
+        "relationActions": [
+          "follow"
+        ]
+      },
+      "flare.datasource.search/v1": {
+        "operations": {
+          "searchPage": {
+            "directions": [
+              "refresh",
+              "older"
+            ]
+          }
+        }
       }
     },
     "timelines": [
@@ -161,6 +186,24 @@
         },
         "icon": "Profile",
         "display": "Grid"
+      }
+    ],
+    "searchTabs": [
+      {
+        "id": "works",
+        "title": {
+          "key": "search.works.title",
+          "fallback": "作品"
+        },
+        "kind": "gallery"
+      },
+      {
+        "id": "users",
+        "title": {
+          "key": "search.users.title",
+          "fallback": "用户"
+        },
+        "kind": "users"
       }
     ]
   }

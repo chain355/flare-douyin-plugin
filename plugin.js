@@ -3340,7 +3340,10 @@
   var FP = "1920|1080|1920|1080|0|0|0|0|0|0|0|0|0|0|0|0|Win32";
   var CAPABILITIES = {
     "flare.datasource.timeline/v1": ["page"],
-    "flare.datasource.profile/v1": ["byId", "byHandle", "timeline"]
+    "flare.datasource.profile/v1": ["byId", "byHandle", "timeline"],
+    "flare.datasource.post/v1": ["detail", "context"],
+    "flare.datasource.relation/v1": ["state", "mutate"],
+    "flare.datasource.search/v1": ["searchPage"]
   };
   var STORE = "douyinFollowing";
   function fail(code, key, message) {
@@ -3586,7 +3589,6 @@
       createdAt: new Date(created || Date.now()).toISOString(),
       content: { format: "plain", value: str(aweme.desc) || "\uFF08\u65E0\u6B63\u6587\uFF09" },
       url: `${ORIGIN}/video/${id}`,
-      detailType: "link",
       media,
       repliesCount: numeric(aweme.statistics?.comment_count),
       favouritesCount: numeric(aweme.statistics?.digg_count),
@@ -3683,6 +3685,163 @@
       endReached: !more
     };
   }
+  function mapComment(awemeId, raw, parentId) {
+    const c = asObj(raw);
+    if (!c) return void 0;
+    const cid = str(c.cid || c.comment_id);
+    if (!cid) return void 0;
+    const user = asObj(c.user) || {};
+    const avatar = firstUrl(user.avatar_thumb) || firstUrl(user.avatar_larger) || firstUrl(user.avatar_medium);
+    const authorId = str(user.sec_uid || user.uid || user.unique_id);
+    const created = (numeric(c.create_time) || 0) * 1e3;
+    return {
+      key: { id: `${awemeId}-c${cid}`, host: HOST },
+      author: authorId ? {
+        key: { id: str(user.sec_uid) || authorId, host: HOST },
+        handle: str(user.unique_id || user.sec_uid || authorId),
+        displayName: str(user.nickname || "\u6296\u97F3\u7528\u6237"),
+        avatarUrl: avatar,
+        url: user.sec_uid ? `${ORIGIN}/user/${str(user.sec_uid)}` : void 0
+      } : void 0,
+      createdAt: new Date(created || Date.now()).toISOString(),
+      content: { format: "plain", value: str(c.text) || "\uFF08\u65E0\u5185\u5BB9\uFF09" },
+      replyTo: { id: parentId || awemeId, host: HOST }
+    };
+  }
+  async function fetchComments(awemeId, cursor, cookies, context) {
+    try {
+      const data = await apiGet("/aweme/v1/web/comment/list/", {
+        aweme_id: awemeId,
+        cursor: cursor || "0",
+        count: 20,
+        item_type: 0,
+        cut_version: 1,
+        rc_total: 0
+      }, cookies, context);
+      const list = arr(data.comments);
+      const items = [];
+      for (const raw of list) {
+        const root = mapComment(awemeId, raw);
+        if (root) items.push(root);
+        const rootId = str(asObj(raw)?.cid);
+        for (const sub of arr(asObj(raw)?.reply_comment)) {
+          const reply = mapComment(awemeId, sub, `${awemeId}-c${rootId}`);
+          if (reply) items.push(reply);
+        }
+      }
+      const next = str(data.cursor);
+      const hasMore = data.has_more === 1 && Boolean(next) && next !== cursor && items.length > 0;
+      return { items, cursor: next, hasMore, total: numeric(data.total ?? asObj(list[0])?.reply_comment_total) };
+    } catch {
+      return { items: [], cursor: "", hasMore: false };
+    }
+  }
+  async function postDetailPage(id, context) {
+    const cookies = (await readSession(context)).cookies;
+    const data = await apiGet("/aweme/v1/web/aweme/detail/", { aweme_id: id }, cookies, context);
+    const aweme = asObj(data.aweme_detail) || asObj(data.aweme);
+    const post = aweme ? mapPost(aweme) : void 0;
+    if (!post) fail("NotFound", "error.postNotFound", "\u6296\u97F3\u4F5C\u54C1\u4E0D\u5B58\u5728\u6216\u6682\u65F6\u65E0\u6CD5\u8BBF\u95EE");
+    let preview;
+    if ((numeric(aweme?.statistics?.comment_count) || 0) > 0) {
+      const comments = await fetchComments(id, "", cookies, context);
+      if (comments.items.length) {
+        preview = { items: comments.items.slice(0, 8), totalCount: numeric(aweme?.statistics?.comment_count) || comments.items.length };
+      }
+    }
+    return { post, presentation: preview ? { replyPreview: preview } : void 0 };
+  }
+  async function postContextPage(id, page, context) {
+    const cookies = (await readSession(context)).cookies;
+    const cursor = page.direction === "refresh" ? "0" : str(page.cursor) || "0";
+    const result = await fetchComments(id, cursor, cookies, context);
+    return {
+      items: result.items.map((post) => ({ type: "post", post })),
+      olderCursor: result.hasMore ? result.cursor : void 0,
+      endReached: !result.hasMore
+    };
+  }
+  async function relationState(key, context) {
+    const users = await readFollowing(context.accountId || "local");
+    return { profileKey: key, following: users.some((u) => u.id === key.id || u.secUid === key.id) };
+  }
+  async function relationMutate(request, context) {
+    const key = request.key;
+    if (request.action !== "Follow" && request.action !== "Unfollow") fail("Unsupported", "error.unsupported", "\u6682\u4E0D\u652F\u6301\u8BE5\u64CD\u4F5C");
+    const owner = context.accountId || "local";
+    const users = await readFollowing(owner);
+    const exists = users.some((u) => u.id === key.id || u.secUid === key.id);
+    if (request.action === "Follow") {
+      if (!exists) await saveFollowing(owner, [...users, { id: key.id, secUid: key.id, name: key.id }], Date.now());
+    } else if (exists) {
+      await saveFollowing(owner, users.filter((u) => u.id !== key.id && u.secUid !== key.id), Date.now());
+    }
+    return { type: "updatedRelation", relation: { profileKey: key, following: request.action === "Follow" } };
+  }
+  async function searchPage(request, context) {
+    const cookies = (await readSession(context)).cookies;
+    const keyword = str(request.query).trim();
+    if (!keyword) return { items: [], endReached: true };
+    const offset = request.page.direction === "refresh" ? 0 : Math.max(0, parseInt(str(request.page.cursor) || "0", 10) || 0);
+    if (request.tabId === "users") {
+      try {
+        const data = await apiGet("/aweme/v1/web/discover/search/", {
+          search_channel: "aweme_user_web",
+          keyword,
+          type: 1,
+          count: 20,
+          offset,
+          search_source: "normal_search",
+          query_correct_type: 1,
+          is_filter_search: 0
+        }, cookies, context);
+        const rawUsers = arr(data.user_list).map((item) => asObj(item)?.user_info || asObj(item)?.user || asObj(item)).filter(Boolean);
+        const seen = /* @__PURE__ */ new Set();
+        const items = [];
+        for (const u of rawUsers) {
+          const mapped = mapProfile(u, true);
+          if (!mapped.key.id || seen.has(mapped.key.id)) continue;
+          seen.add(mapped.key.id);
+          items.push(mapped);
+        }
+        const hasMore = data.has_more === 1 && rawUsers.length > 0;
+        return { items, olderCursor: hasMore ? String(offset + rawUsers.length) : void 0, endReached: !hasMore };
+      } catch {
+        return { items: [], endReached: true };
+      }
+    }
+    try {
+      const data = await apiGet("/aweme/v1/web/general/search/single/", {
+        search_channel: "aweme_video_web",
+        keyword,
+        offset,
+        count: 10,
+        search_source: "normal_search",
+        query_correct_type: 1,
+        is_filter_search: 0
+      }, cookies, context);
+      const rawItems = arr(data.data).map((item) => {
+        const obj = asObj(item);
+        return asObj(obj?.aweme_info) || (obj && str(obj.aweme_id) ? obj : void 0);
+      }).filter(Boolean);
+      const seen = /* @__PURE__ */ new Set();
+      const posts = [];
+      for (const raw of rawItems) {
+        const post = mapPost(raw);
+        if (!post || seen.has(post.key.id)) continue;
+        seen.add(post.key.id);
+        posts.push(post);
+      }
+      const hasMore = data.has_more === 1 && rawItems.length > 0;
+      return {
+        items: posts.map((post) => ({ type: "post", post })),
+        olderCursor: hasMore ? String(offset + rawItems.length) : void 0,
+        endReached: !hasMore
+      };
+    } catch {
+      return { items: [], endReached: true };
+    }
+  }
   defineFlareSocialPlugin({
     login: {
       browser: {
@@ -3733,6 +3892,27 @@
         },
         async timeline(request, context) {
           return profileTimelinePage(request, context);
+        }
+      },
+      post: {
+        async detail(request, context) {
+          return postDetailPage(request.key.id, context);
+        },
+        async context(request, context) {
+          return postContextPage(request.key.id, request.page, context);
+        }
+      },
+      relation: {
+        async state(request, context) {
+          return relationState(request.key, context);
+        },
+        async mutate(request, context) {
+          return relationMutate(request, context);
+        }
+      },
+      search: {
+        async searchPage(request, context) {
+          return searchPage(request, context);
         }
       }
     }
