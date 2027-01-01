@@ -60,7 +60,7 @@ function baseParams(): Record<string, string | number> {
     browser_language: "zh-CN", browser_platform: "Win32", browser_name: "Chrome",
     browser_version: "131.0.0.0", browser_online: "true", engine_name: "Blink",
     engine_version: "131.0.0.0", os_name: "Windows", os_version: "10", cpu_core_num: 8,
-    device_memory: 8, platform: "PC", downlink: 10, effective_type: "4g", round_trip_time: 100,
+    pc_libra_divert: "Windows", device_memory: 8, platform: "PC", downlink: 10, effective_type: "4g", round_trip_time: 100,
     msToken: "",
   };
 }
@@ -68,10 +68,17 @@ async function apiGet(path: string, params: Record<string, string | number>, coo
   const p = { ...baseParams(), ...params };
   const ms = cookieValue(cookies, "msToken");
   if (ms) p.msToken = ms; else if (!p.msToken) p.msToken = fakeToken();
+  const verifyFp = cookieValue(cookies, "s_v_web_id");
+  if (verifyFp && !("verifyFp" in p)) { p.verifyFp = verifyFp; p.fp = verifyFp; }
+  const uifid = cookieValue(cookies, "UIFID") || cookieValue(cookies, "UIFID_TEMP");
+  if (uifid) p.uifid = uifid;
   const { url } = signDouyinQuery(ORIGIN + path, p, UA, FP);
   const res = await flare.http.request({
     method: "GET", url, cookies: cookies.map((c) => ({ name: c.name, value: c.value })),
-    headers: { "User-Agent": UA, Referer: ORIGIN + "/", Accept: "application/json, text/plain, */*", "Accept-Language": "zh-CN,zh;q=0.9" },
+    headers: {
+      "User-Agent": UA, Referer: ORIGIN + "/", Accept: "application/json, text/plain, */*", "Accept-Language": "zh-CN,zh;q=0.9",
+      "x-tt-argus": "1", ...(uifid ? { uifid } : {}),
+    },
     timeoutMillis: 25000,
   });
   if (context) await updateCookies(res.headers, context);
