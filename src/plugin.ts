@@ -15,8 +15,6 @@ const CAPABILITIES = {
 const STORE = "douyinFollowing";
 const CACHE_STORE = "douyinTimelineCache";
 const CACHE_PREFIX = "a:";
-// 单个作者的缓存超过该时长视为过期，刷新时优先重拉最久没检查的作者。
-const AUTHOR_STALE_MS = 15 * 60 * 1000;
 // 单次刷新最多重拉的作者数，避免一次刷新把上百个作者全部请求一遍。
 const MAX_FETCH_PER_REFRESH = 40;
 const FETCH_CONCURRENCY = 8;
@@ -303,7 +301,6 @@ function mergeCachedPosts(users: FollowUser[], cache: Record<string, AuthorPostC
 // 冷启动（缓存为空）时全量扫描一次，保证首次进入就能看到完整关注时间线。
 async function refreshPostPool(users: FollowUser[], cookies: Cookie[]): Promise<PostV1[]> {
   const cache = await readPostCache();
-  const now = Date.now();
   const followed = new Set(users.map((u) => u.secUid));
   const gone = Object.keys(cache).filter((sec) => !followed.has(sec));
   for (const sec of gone) delete cache[sec];
@@ -313,12 +310,9 @@ async function refreshPostPool(users: FollowUser[], cookies: Cookie[]): Promise<
   if (cold) {
     picked = users;
   } else {
-    const due = users.filter((u) => {
-      const entry = cache[u.secUid];
-      return !entry || now - entry.fetchedAt > AUTHOR_STALE_MS;
-    });
-    due.sort((a, b) => (cache[a.secUid]?.fetchedAt || 0) - (cache[b.secUid]?.fetchedAt || 0));
-    picked = due.slice(0, MAX_FETCH_PER_REFRESH);
+    // 不设固定冷却时间：每轮刷新都取「最久没检查过」的作者，连续刷新会一轮轮推进覆盖全部关注对象。
+    const ordered = users.slice().sort((a, b) => (cache[a.secUid]?.fetchedAt || 0) - (cache[b.secUid]?.fetchedAt || 0));
+    picked = ordered.slice(0, MAX_FETCH_PER_REFRESH);
   }
 
   const update: Record<string, AuthorPostCache> = {};
@@ -339,11 +333,46 @@ async function refreshPostPool(users: FollowUser[], cookies: Cookie[]): Promise<
   return mergeCachedPosts(users, cache);
 }
 
+// 抖音网页端真正的「关注流」接口：一次请求就按官方顺序返回所有关注作者的作品（含直播卡片），
+// 不存在逐作者采样遗漏。返回结构：{ data: [{aweme}, {cell_room}], cursor, has_more }。
+// 接口可用时优先使用；不可用时回退到逐作者扫描 + 缓存。
+async function fetchFollowFeedPage(cursor: string, cookies: Cookie[], context?: PluginInvocationContextV1): Promise<PageV1<TimelineItemV1> | undefined> {
+  try {
+    const data = await apiGet("/aweme/v1/web/follow/feed/", {
+      cursor, level: 1, count: 20, pull_type: 0, aweme_ids: "", room_ids: "",
+      webcast_sdk_version: 170400, webcast_version_code: 170400,
+    }, cookies, context, ORIGIN + "/follow");
+    if (data.status_code !== undefined && numeric(data.status_code) !== 0) return undefined;
+    const awemes = arr(data.data).map((entry) => asObj(entry)?.aweme).filter(Boolean);
+    const source = awemes.length ? awemes : arr(data.aweme_list);
+    const posts = source.map(mapPost).filter((p): p is PostV1 => Boolean(p));
+    if (!posts.length) return undefined;
+    const next = str(data.cursor ?? data.max_cursor ?? "");
+    const moreRaw = data.has_more;
+    const more = moreRaw === true || (numeric(moreRaw) || 0) !== 0;
+    const hasMore = more && Boolean(next) && next !== cursor;
+    return {
+      items: posts.map((post) => ({ type: "post", post } as TimelineItemV1)),
+      olderCursor: hasMore ? `ff:${next}` : undefined,
+      endReached: !hasMore,
+    };
+  } catch { return undefined; }
+}
+
 let poolMemo: { owner: string; at: number; posts: PostV1[] } | undefined;
 
 async function timelinePage(page: PageRequestV1, context: PluginInvocationContextV1): Promise<PageV1<TimelineItemV1>> {
   const owner = context.accountId || "local";
   const cookies = (await readSession(context)).cookies;
+  // 优先走官方关注流（刷新 + ff: 翻页游标）。
+  const rawCursor = String(page.cursor || "");
+  if (page.direction === "refresh") {
+    const ff = await fetchFollowFeedPage("", cookies, context);
+    if (ff) return ff;
+  } else if (rawCursor.startsWith("ff:")) {
+    const ff = await fetchFollowFeedPage(rawCursor.slice(3), cookies, context);
+    if (ff) return ff;
+  }
   let users = await readFollowing(owner);
   // 关注列表 6 小时以上未更新时重新拉取，避免漏掉新关注的创作者。
   const stale = await readFollowingUpdatedAt(owner);
