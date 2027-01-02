@@ -185,6 +185,13 @@ async function readFollowing(owner: string): Promise<FollowUser[]> {
     return arr(entry?.users).map(asObj).filter(Boolean).map((u: any) => ({ id: str(u.id), secUid: str(u.secUid), name: str(u.name), avatar: str(u.avatar) || undefined })).filter((u) => u.id && u.secUid);
   } catch { return []; }
 }
+async function readFollowingUpdatedAt(owner: string): Promise<number> {
+  if (!flare.storage?.open) return 0;
+  try {
+    const snap = await flare.storage.open(STORE).read();
+    return numeric(asObj(snap.values?.[owner])?.updatedAt) || 0;
+  } catch { return 0; }
+}
 
 function mapPost(aweme: any): PostV1 | undefined {
   const id = str(aweme?.aweme_id); if (!id) return undefined;
@@ -230,7 +237,7 @@ function diagnosticPost(message: string): PageV1<TimelineItemV1 | ProfileV1> {
 }
 async function fetchAuthorPosts(user: FollowUser, cookies: Cookie[]): Promise<PostV1[]> {
   try {
-    const data = await apiGet("/aweme/v1/web/aweme/post/", { sec_user_id: user.secUid, max_cursor: 0, count: 3, locate_query: "false" }, cookies);
+    const data = await apiGet("/aweme/v1/web/aweme/post/", { sec_user_id: user.secUid, max_cursor: 0, count: 6, locate_query: "false" }, cookies);
     return arr(data.aweme_list).map(mapPost).filter((p): p is PostV1 => Boolean(p));
   } catch { return []; }
 }
@@ -239,31 +246,43 @@ async function timelinePage(page: PageRequestV1, context: PluginInvocationContex
   const owner = context.accountId || "local";
   const cookies = (await readSession(context)).cookies;
   let users = await readFollowing(owner);
-  if (!users.length) {
-    // 首次刷新时拉取一次关注列表并写入本地；之后只从本地列表刷新作品。
+  // 关注列表 6 小时以上未更新时重新拉取，避免漏掉新关注的创作者。
+  const stale = await readFollowingUpdatedAt(owner);
+  if (!users.length || !stale || Date.now() - stale > 6 * 3600 * 1000) {
     try {
       const profile = await profileSelf(cookies, context);
       if (profile) {
         const secUid = String((profile.url || "").split("/user/")[1] || "");
         if (secUid) {
-          users = await fetchFollowing(cookies, secUid, profile.key.id);
-          if (users.length) await saveFollowing(owner, users, Date.now()).catch(() => undefined);
+          const fresh = await fetchFollowing(cookies, secUid, profile.key.id);
+          if (fresh.length) {
+            users = fresh;
+            await saveFollowing(owner, users, Date.now()).catch(() => undefined);
+          }
         }
       }
-    } catch { /* keep empty */ }
+    } catch { /* keep cached list */ }
   }
   if (!users.length) return { items: [], endReached: true };
-  const batch = Math.max(1, Math.min(page.limit || 8, 10));
+  // 刷新时采样更多关注对象（而非只有前 8 个），每个作者取最近 6 条，避免大量新作品被漏刷。
+  const span = 100;
   const start = page.direction === "older" ? Math.max(0, parseInt(page.cursor || "0", 10) || 0) : 0;
-  const slice = users.slice(start, start + batch);
+  const slice = users.slice(start, start + span);
   const posts: PostV1[] = [];
-  for (const user of slice) posts.push(...await fetchAuthorPosts(user, cookies));
+  for (let i = 0; i < slice.length; i += 8) {
+    const chunk = slice.slice(i, i + 8);
+    const results = await Promise.all(chunk.map((user) => fetchAuthorPosts(user, cookies).catch(() => [] as PostV1[])));
+    for (const r of results) posts.push(...r);
+  }
   posts.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
   const next = start + slice.length;
+  const hasMore = next < users.length;
+  // 单页返回过多会卡 UI，刷新时只给最新一段，其余通过 older 分页继续取。
+  const capped = posts.slice(0, Math.max(20, page.limit || 30));
   return {
-    items: posts.map((post) => ({ type: "post", post } as TimelineItemV1)),
-    olderCursor: next < users.length ? String(next) : undefined,
-    endReached: next >= users.length,
+    items: capped.map((post) => ({ type: "post", post } as TimelineItemV1)),
+    olderCursor: hasMore || posts.length > capped.length ? String(Math.min(next, users.length)) : undefined,
+    endReached: !hasMore && posts.length <= capped.length,
   };
 }
 
