@@ -655,7 +655,8 @@ function abogusModel2Endpoint(userAgent, baseEndpoint, params, body = "", finger
 
 
 export function signDouyinQuery(baseEndpoint: string, params: Record<string, string | number>, userAgent: string, fingerprint?: string): { url: string; abogus: string } {
-  const paramStr = Object.entries(params).map(([k, v]) => `${k}=${v}`).join("&");
+  // a_bogus 的签名输入必须与最终 URL 中的查询串一致：中文关键词、空格等都要先做 URL 编码。
+  const paramStr = Object.entries(params).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`).join("&");
   const result = getABogus(paramStr, "", { userAgent, fingerprint: fingerprint || FIXED_FP });
   const separator = baseEndpoint.includes("?") ? "&" : "?";
   return { url: `${baseEndpoint}${separator}${result.params}`, abogus: result.abogus };

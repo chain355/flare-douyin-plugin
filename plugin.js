@@ -3327,7 +3327,7 @@
     };
   }
   function signDouyinQuery(baseEndpoint, params, userAgent, fingerprint) {
-    const paramStr = Object.entries(params).map(([k, v]) => `${k}=${v}`).join("&");
+    const paramStr = Object.entries(params).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`).join("&");
     const result = getABogus(paramStr, "", { userAgent, fingerprint: fingerprint || FIXED_FP });
     const separator = baseEndpoint.includes("?") ? "&" : "?";
     return { url: `${baseEndpoint}${separator}${result.params}`, abogus: result.abogus };
@@ -3863,6 +3863,8 @@
         try {
           const data = await apiGet(attempt.path, attempt.params, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=user`);
           const users = collectSearchUsers(data);
+          const code = data?.status_code ?? 0;
+          if ((numeric(code) ?? 0) > 0 && !users.length) throw new Error(`\u6296\u97F3\u641C\u7D22\u63A5\u53E3\u8FD4\u56DE\u9519\u8BEF\uFF1A${str(data?.status_msg || code)}`);
           if (users.length) {
             const hasMore = data.has_more === 1 && users.length > 0;
             return { items: users, olderCursor: hasMore ? String(offset + users.length) : void 0, endReached: !hasMore };
@@ -3885,6 +3887,8 @@
       try {
         const data = await apiGet(attempt.path, attempt.params, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=video`);
         const posts = collectSearchPosts(data);
+        const code = data?.status_code ?? 0;
+        if ((numeric(code) ?? 0) > 0 && !posts.length) throw new Error(`\u6296\u97F3\u641C\u7D22\u63A5\u53E3\u8FD4\u56DE\u9519\u8BEF\uFF1A${str(data?.status_msg || code)}`);
         if (posts.length) {
           const hasMore = data.has_more === 1 && posts.length > 0;
           return {

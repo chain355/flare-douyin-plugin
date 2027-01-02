@@ -417,6 +417,8 @@ async function searchPage(request: SearchPageRequestV1, context: PluginInvocatio
       try {
         const data = await apiGet(attempt.path, attempt.params, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=user`);
         const users = collectSearchUsers(data);
+        const code = data?.status_code ?? 0;
+        if ((numeric(code) ?? 0) > 0 && !users.length) throw new Error(`抖音搜索接口返回错误：${str(data?.status_msg || code)}`);
         if (users.length) {
           const hasMore = data.has_more === 1 && users.length > 0;
           return { items: users, olderCursor: hasMore ? String(offset + users.length) : undefined, endReached: !hasMore };
@@ -437,6 +439,8 @@ async function searchPage(request: SearchPageRequestV1, context: PluginInvocatio
     try {
       const data = await apiGet(attempt.path, attempt.params, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=video`);
       const posts = collectSearchPosts(data);
+      const code = data?.status_code ?? 0;
+      if ((numeric(code) ?? 0) > 0 && !posts.length) throw new Error(`抖音搜索接口返回错误：${str(data?.status_msg || code)}`);
       if (posts.length) {
         const hasMore = data.has_more === 1 && posts.length > 0;
         return {
