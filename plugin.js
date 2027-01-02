@@ -2726,10 +2726,179 @@
 
   // src/abogus.ts
   var import_sm_crypto = __toESM(require_src());
+
+  // src/websign.ts
+  var WEB_SIGN_SALT = "A96D855A08C0A9707F8BEF0D9A527E4E";
+  var UIFID_COOKIE_NAMES = ["uifid", "uifid_temp", "uifidtemp", "UIFID", "UIFID_TEMP", "UIFIDTEMP"];
+  function pickUifid(cookies) {
+    const map = /* @__PURE__ */ new Map();
+    for (const c of cookies || []) if (c && c.name && c.value && !map.has(c.name)) map.set(c.name, c.value);
+    for (const name of UIFID_COOKIE_NAMES) {
+      const value = map.get(name);
+      if (value) return { name, value };
+    }
+    return void 0;
+  }
+  function encodeFormComponent(input) {
+    return encodeURIComponent(String(input)).replace(/[!'()~]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase()).replace(/%20/g, "+");
+  }
+  function encodeFormPairs(pairs) {
+    return pairs.map(([k, v]) => `${encodeFormComponent(k)}=${encodeFormComponent(v)}`).join("&");
+  }
+  function utf8Bytes(input) {
+    const out = [];
+    for (let i = 0; i < input.length; i++) {
+      let code = input.charCodeAt(i);
+      if (code >= 55296 && code <= 56319 && i + 1 < input.length) {
+        const next = input.charCodeAt(i + 1);
+        if (next >= 56320 && next <= 57343) {
+          code = 65536 + (code - 55296 << 10) + (next - 56320);
+          i++;
+        }
+      }
+      if (code < 128) out.push(code);
+      else if (code < 2048) out.push(192 | code >> 6, 128 | code & 63);
+      else if (code < 65536) out.push(224 | code >> 12, 128 | code >> 6 & 63, 128 | code & 63);
+      else out.push(240 | code >> 18, 128 | code >> 12 & 63, 128 | code >> 6 & 63, 128 | code & 63);
+    }
+    return out;
+  }
+  function md5Hex(input) {
+    const bytes = utf8Bytes(input);
+    const msgLen = bytes.length;
+    const bitLenLow = msgLen << 3 >>> 0;
+    const bitLenHigh = Math.floor(msgLen / 536870912) >>> 0;
+    bytes.push(128);
+    while (bytes.length % 64 !== 56) bytes.push(0);
+    bytes.push(bitLenLow & 255, bitLenLow >>> 8 & 255, bitLenLow >>> 16 & 255, bitLenLow >>> 24 & 255);
+    bytes.push(bitLenHigh & 255, bitLenHigh >>> 8 & 255, bitLenHigh >>> 16 & 255, bitLenHigh >>> 24 & 255);
+    let a0 = 1732584193, b0 = 4023233417, c0 = 2562383102, d0 = 271733878;
+    const S = [
+      7,
+      12,
+      17,
+      22,
+      7,
+      12,
+      17,
+      22,
+      7,
+      12,
+      17,
+      22,
+      7,
+      12,
+      17,
+      22,
+      5,
+      9,
+      14,
+      20,
+      5,
+      9,
+      14,
+      20,
+      5,
+      9,
+      14,
+      20,
+      5,
+      9,
+      14,
+      20,
+      4,
+      11,
+      16,
+      23,
+      4,
+      11,
+      16,
+      23,
+      4,
+      11,
+      16,
+      23,
+      4,
+      11,
+      16,
+      23,
+      6,
+      10,
+      15,
+      21,
+      6,
+      10,
+      15,
+      21,
+      6,
+      10,
+      15,
+      21,
+      6,
+      10,
+      15,
+      21
+    ];
+    const K = [];
+    for (let i = 0; i < 64; i++) K.push(Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) >>> 0);
+    const M = new Array(16);
+    for (let offset = 0; offset < bytes.length; offset += 64) {
+      for (let i = 0; i < 16; i++) {
+        const j = offset + i * 4;
+        M[i] = (bytes[j] | bytes[j + 1] << 8 | bytes[j + 2] << 16 | bytes[j + 3] << 24) >>> 0;
+      }
+      let A = a0, B = b0, C = c0, D = d0;
+      for (let i = 0; i < 64; i++) {
+        let F, g;
+        if (i < 16) {
+          F = B & C | ~B & D;
+          g = i;
+        } else if (i < 32) {
+          F = D & B | ~D & C;
+          g = (5 * i + 1) % 16;
+        } else if (i < 48) {
+          F = B ^ C ^ D;
+          g = (3 * i + 5) % 16;
+        } else {
+          F = C ^ (B | ~D);
+          g = 7 * i % 16;
+        }
+        F = F + A + K[i] + M[g] >>> 0;
+        A = D;
+        D = C;
+        C = B;
+        B = B + (F << S[i] | F >>> 32 - S[i]) >>> 0;
+      }
+      a0 = a0 + A >>> 0;
+      b0 = b0 + B >>> 0;
+      c0 = c0 + C >>> 0;
+      d0 = d0 + D >>> 0;
+    }
+    const hex = (n) => {
+      let s = "";
+      for (let i = 0; i < 4; i++) {
+        const b = n >>> i * 8 & 255;
+        s += (b < 16 ? "0" : "") + b.toString(16);
+      }
+      return s;
+    };
+    return hex(a0) + hex(b0) + hex(c0) + hex(d0);
+  }
+  function signWebQuery(pairs, uifid, timestampSec) {
+    const stamp = String(Math.floor(timestampSec ?? Date.now() / 1e3));
+    const covered = pairs.slice();
+    if (!covered.some(([k]) => k === "uifid")) covered.push(["uifid", uifid]);
+    covered.push(["timestamp", stamp]);
+    const query = encodeFormPairs(covered);
+    const signature = md5Hex(`${uifid}_${stamp}_${WEB_SIGN_SALT}_${query}`);
+    return { query: `${query}&x-secsdk-web-signature=${signature}`, signature, timestamp: stamp };
+  }
+
+  // src/abogus.ts
   var sm3 = import_sm_crypto.default.sm3;
   var FIXED_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
   var FIXED_FP = "1920|1080|1920|1080|0|0|0|0|0|0|0|0|0|0|0|0|Win32";
-  function utf8Bytes(input) {
+  function utf8Bytes2(input) {
     const out = [];
     for (let i = 0; i < input.length; i++) {
       let c = input.charCodeAt(i);
@@ -3132,7 +3301,7 @@
     const sm3Func = sm3;
     let hexResult;
     if (typeof input === "string") {
-      const bytes = utf8Bytes(input);
+      const bytes = utf8Bytes2(input);
       hexResult = sm3Func(bytes);
     } else {
       hexResult = sm3Func(input);
@@ -3326,12 +3495,12 @@
       body
     };
   }
-  function signDouyinQuery(baseEndpoint, params, userAgent, fingerprint, trailing = "") {
-    const paramStr = Object.entries(params).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`).join("&");
+  function signDouyinParts(params, userAgent, fingerprint) {
+    const parts = Object.entries(params).map(([k, v]) => [k, String(v)]);
+    const paramStr = parts.map(([k, v]) => `${encodeFormComponent(k)}=${encodeFormComponent(v)}`).join("&");
     const result = getABogus(paramStr, "", { userAgent, fingerprint: fingerprint || FIXED_FP });
-    const separator = baseEndpoint.includes("?") ? "&" : "?";
-    const tail = trailing ? `&${trailing}` : "";
-    return { url: `${baseEndpoint}${separator}${result.params}${tail}`, abogus: result.abogus };
+    parts.push(["a_bogus", result.abogus]);
+    return { parts, abogus: result.abogus };
   }
 
   // src/mstoken.ts
@@ -3468,21 +3637,23 @@
     }
   }
   var deviceMemo = /* @__PURE__ */ new Map();
-  function randInt(min, max) {
-    return min + Math.floor(Math.random() * (max - min + 1));
+  function screenSizeOf(cookies) {
+    const sw = parseInt(cookieValue(cookies, "dy_swidth"), 10);
+    const sh = parseInt(cookieValue(cookies, "dy_sheight"), 10);
+    return {
+      w: Number.isFinite(sw) && sw >= 320 && sw <= 8e3 ? sw : 1920,
+      h: Number.isFinite(sh) && sh >= 320 && sh <= 8e3 ? sh : 1080
+    };
   }
-  function genBrowserFp(platform = "Win32") {
-    const iw = randInt(1280, 1920);
-    const ih = randInt(720, 1080);
-    const ow = iw + randInt(24, 32);
-    const oh = ih + randInt(75, 90);
-    const sx = 0;
-    const sy = Math.random() < 0.5 ? 0 : 30;
-    const sw = randInt(1280, 1920);
-    const sh = randInt(720, 1080);
-    const aw = Math.min(sw, randInt(1280, 1920));
-    const ah = Math.min(sh, randInt(760, 1080));
-    return `${iw}|${ih}|${ow}|${oh}|${sx}|${sy}|0|0|${sw}|${sh}|${aw}|${ah}|${iw}|${ih}|24|24|${platform}`;
+  function genBrowserFp(cookies, platform = "Win32") {
+    const { w, h } = screenSizeOf(cookies);
+    const availH = Math.max(h - 48, 1);
+    const innerH = Math.max(availH - 85, 1);
+    return `${w}|${innerH}|${w}|${availH}|0|0|0|0|${w}|${h}|${w}|${availH}|${w}|${innerH}|24|24|${platform}`;
+  }
+  function browserFpKey(cookies) {
+    const { w, h } = screenSizeOf(cookies);
+    return `${w}x${h}`;
   }
   async function deviceOf(context) {
     const owner = context?.accountId || "local";
@@ -3493,7 +3664,7 @@
       if (flare.storage?.open) {
         const snap = await flare.storage.open(FP_STORE).read();
         const saved = asObj(asObj(snap.values)?.[owner]);
-        if (saved) info = { bfp: str(saved.bfp) || void 0, webid: str(saved.webid) || void 0, wAt: numeric(saved.wAt), fakeMs: str(saved.fakeMs) || void 0 };
+        if (saved) info = { bfp: str(saved.bfp) || void 0, bfpKey: str(saved.bfpKey) || void 0, webid: str(saved.webid) || void 0, wAt: numeric(saved.wAt), fakeMs: str(saved.fakeMs) || void 0 };
       }
     } catch {
     }
@@ -3511,12 +3682,9 @@
     }
   }
   function baseParams(cookies) {
-    const sw = parseInt(cookieValue(cookies, "dy_swidth"), 10);
-    const sh = parseInt(cookieValue(cookies, "dy_sheight"), 10);
     const cpu = parseInt(cookieValue(cookies, "device_web_cpu_core"), 10);
     const mem = parseInt(cookieValue(cookies, "device_web_memory_size"), 10);
-    const screenW = Number.isFinite(sw) && sw > 200 && sw <= 8e3 ? sw : 1920;
-    const screenH = Number.isFinite(sh) && sh > 200 && sh <= 8e3 ? sh : 1080;
+    const { w: screenW, h: screenH } = screenSizeOf(cookies);
     return {
       device_platform: "webapp",
       aid: "6383",
@@ -3672,10 +3840,11 @@
   }
   async function apiGet(path, params, cookies, context, referer, opts) {
     const dev = await deviceOf(context);
+    const fpKey = browserFpKey(cookies);
     let bfp = dev.bfp;
-    if (!bfp || opts?.freshFp) {
-      bfp = genBrowserFp();
-      if (context) await saveDevice(context, { bfp });
+    if (!bfp || dev.bfpKey !== fpKey || opts?.freshFp) {
+      bfp = genBrowserFp(cookies);
+      if (context) await saveDevice(context, { bfp, bfpKey: fpKey });
     }
     const p = { ...baseParams(cookies), ...params };
     let reqCookiesBase = cookies;
@@ -3693,25 +3862,45 @@
     p.msToken = ms;
     delete p.verifyFp;
     delete p.fp;
+    delete p.uifid;
     const sV = cookieValue(cookies, "s_v_web_id") || cookieValue(cookies, "verifyFp");
     const verifyFp = sV.startsWith("verify_") ? sV : "";
-    const uifid = cookieValue(cookies, "UIFID");
-    if (uifid) p.uifid = uifid;
     const webid = cookieValue(cookies, "webid") || cookieValue(cookies, "user_unique_id") || dev.webid || "";
     if (webid) p.webid = webid;
-    const trailing = verifyFp ? `verifyFp=${encodeURIComponent(verifyFp)}&fp=${encodeURIComponent(verifyFp)}` : "";
-    const { url } = signDouyinQuery(ORIGIN + path, p, UA, bfp, trailing);
+    const isSearch = path.includes("/search/");
+    if (!isSearch) {
+      const legacyUifid = cookieValue(cookies, "UIFID");
+      if (legacyUifid) p.uifid = legacyUifid;
+    }
+    const { parts } = signDouyinParts(p, UA, bfp);
+    if (verifyFp) {
+      parts.push(["verifyFp", verifyFp]);
+      parts.push(["fp", verifyFp]);
+    }
+    const ui = isSearch ? pickUifid(cookies) : void 0;
+    let query = encodeFormPairs(parts);
+    const headers = {
+      "User-Agent": UA,
+      Referer: referer || ORIGIN + "/",
+      Accept: "application/json, text/plain, */*",
+      "Accept-Language": "zh-CN,zh;q=0.9"
+    };
+    if (ui) {
+      const signed = signWebQuery(parts, ui.value);
+      query = signed.query;
+      if (/^[\x21-\x7e]+$/.test(ui.value)) {
+        headers["uifid"] = ui.value;
+        headers["x-secsdk-web-signature"] = signed.signature;
+        headers["x-secsdk-web-expire"] = signed.timestamp;
+      }
+    }
+    const url = `${ORIGIN}${path}?${query}`;
     const sent = requestCookies(reqCookiesBase);
     const req = (redirect) => ({
       method: "GET",
       url,
       cookies: sent,
-      headers: {
-        "User-Agent": UA,
-        Referer: referer || ORIGIN + "/",
-        Accept: "application/json, text/plain, */*",
-        "Accept-Language": "zh-CN,zh;q=0.9"
-      },
+      headers,
       timeoutMillis: REQUEST_TIMEOUT_MS,
       ...redirect ? { redirect } : {}
     });
@@ -4368,12 +4557,15 @@
     const msInfo = await ensureSessionMsToken(cookies, context);
     let searchCookies = msInfo.cookies;
     const usersTab = request.tabId === "users";
-    const referer = ORIGIN + "/search/" + encodeURIComponent(keyword) + (usersTab ? "?type=user" : "?type=video");
+    const searchBase = ORIGIN + "/search/" + encodeURIComponent(keyword);
+    const referer = usersTab ? searchBase + "?type=user" : searchBase;
+    const refererVideo = searchBase + "?type=video";
     const first = offset === 0;
     const diag = [];
     const state = { blocked: "" };
     const webid = await ensureWebid(cookies, context);
-    diag.push(`env webid=${webid ? "yes" : "no"} uifid=${cookieValue(cookies, "UIFID") ? "yes" : "no"} verifyFp=${cookieValue(cookies, "s_v_web_id") ? "yes" : "no"} msToken=${msInfo.src}(${msInfo.token.length}) cookies=${cookies.length}\u2192${searchCookies.length} ua=Chrome/${UA_VERSION}`);
+    const ui = pickUifid(cookies);
+    diag.push(`env bfp=${browserFpKey(cookies)} webid=${webid ? "yes" : "no"} uifid=${ui ? `${ui.name}(${ui.value.length})` : "no"} verifyFp=${cookieValue(cookies, "s_v_web_id") ? "yes" : "no"} webSign=${ui ? "yes" : "no"} msToken=${msInfo.src}(${msInfo.token.length}) cookies=${cookies.length}\u2192${searchCookies.length} ua=Chrome/${UA_VERSION}`);
     const noteNil = (data, nil) => {
       if (nil.type === "verify_check" || nil.item === "verify_check") state.blocked = "verify";
       else if (numeric(data.status_code) === 2483 || nil.type === "need_login") state.blocked = "login";
@@ -4400,20 +4592,17 @@
       ...searchId ? { search_id: searchId } : {}
     };
     const callGeneral = async () => {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        state.blocked = "";
-        try {
-          const data = await apiGet("/aweme/v1/web/general/search/single/", generalParams, searchCookies, context, referer, attempt > 0 ? { freshFp: true } : void 0);
-          const nil = readSearchNil(data);
-          diag.push(`${attempt > 0 ? "[fresh-fp retry] " : ""}${searchDiagLine("/aweme/v1/web/general/search/single/", data, nil)}`);
-          noteNil(data, nil);
-          if (state.blocked !== "verify" || attempt === 1) return data;
-        } catch (e) {
-          diag.push(`/aweme/v1/web/general/search/single/ error=${String(e).slice(0, 200)}`);
-          return void 0;
-        }
+      state.blocked = "";
+      try {
+        const data = await apiGet("/aweme/v1/web/general/search/single/", generalParams, searchCookies, context, referer);
+        const nil = readSearchNil(data);
+        diag.push(searchDiagLine("/aweme/v1/web/general/search/single/", data, nil));
+        noteNil(data, nil);
+        return data;
+      } catch (e) {
+        diag.push(`/aweme/v1/web/general/search/single/ error=${String(e).slice(0, 200)}`);
+        return void 0;
       }
-      return void 0;
     };
     if (usersTab) {
       let sawAnything = false;
@@ -4480,7 +4669,7 @@
           pc_search_top_1_params: '{"enable_ai_search_top_1":1}',
           ...searchId ? { search_id: searchId } : {}
         };
-        const data = await apiGet("/aweme/v1/web/search/item/", params, searchCookies, context, referer);
+        const data = await apiGet("/aweme/v1/web/search/item/", params, searchCookies, context, refererVideo);
         const nil = readSearchNil(data);
         diag.push(searchDiagLine("/aweme/v1/web/search/item/", data, nil));
         noteNil(data, nil);

@@ -1,5 +1,6 @@
 // @ts-nocheck
 import smCrypto from "sm-crypto";
+import { encodeFormComponent } from "./websign";
 
 const sm3 = (smCrypto as any).sm3 as (input: number[]) => string;
 const FIXED_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -654,12 +655,22 @@ function abogusModel2Endpoint(userAgent, baseEndpoint, params, body = "", finger
 }
 
 
-export function signDouyinQuery(baseEndpoint: string, params: Record<string, string | number>, userAgent: string, fingerprint?: string, trailing = ""): { url: string; abogus: string } {
+// 按真实页面（URLSearchParams）的编码规则拼查询串并算 a_bogus，返回有序参数对（含末尾的 a_bogus）。
+// 后续的 verifyFp/fp/uifid/timestamp/x-secsdk-web-signature 由 websign 统一追加并签名（顺序与线上抓包一致）。
+export function signDouyinParts(params: Record<string, string | number>, userAgent: string, fingerprint?: string): { parts: Array<[string, string]>; abogus: string } {
   // a_bogus 的签名输入必须与最终 URL 中的查询串一致：中文关键词、空格等都要先做 URL 编码。
-  const paramStr = Object.entries(params).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`).join("&");
+  const parts: Array<[string, string]> = Object.entries(params).map(([k, v]) => [k, String(v)] as [string, string]);
+  const paramStr = parts.map(([k, v]) => `${encodeFormComponent(k)}=${encodeFormComponent(v)}`).join("&");
   const result = getABogus(paramStr, "", { userAgent, fingerprint: fingerprint || FIXED_FP });
+  parts.push(["a_bogus", result.abogus]);
+  return { parts, abogus: result.abogus };
+}
+
+export function signDouyinQuery(baseEndpoint: string, params: Record<string, string | number>, userAgent: string, fingerprint?: string, trailing = ""): { url: string; abogus: string } {
+  const { parts, abogus } = signDouyinParts(params, userAgent, fingerprint);
   const separator = baseEndpoint.includes("?") ? "&" : "?";
+  const query = parts.map(([k, v]) => `${encodeFormComponent(k)}=${encodeFormComponent(v)}`).join("&");
   // 真实网页的顺序：a_bogus 签名时不含 verifyFp/fp，这两个参数追加在 a_bogus 之后。
   const tail = trailing ? `&${trailing}` : "";
-  return { url: `${baseEndpoint}${separator}${result.params}${tail}`, abogus: result.abogus };
+  return { url: `${baseEndpoint}${separator}${query}${tail}`, abogus };
 }

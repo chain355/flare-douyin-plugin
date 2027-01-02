@@ -1,5 +1,6 @@
-import { signDouyinQuery } from "./abogus";
+import { signDouyinParts } from "./abogus";
 import { fetchRealMsToken } from "./mstoken";
+import { encodeFormPairs, pickUifid, signWebQuery } from "./websign";
 
 const ORIGIN = "https://www.douyin.com";
 const HOST = "www.douyin.com";
@@ -98,24 +99,33 @@ async function updateCookies(headers: Record<string, string[]>, context: PluginI
 }
 
 // 设备环境（按账号持久化在 douyinDevice 存储里）：
-//   bfp    a_bogus 用的浏览器指纹（真实 Chrome 形状，随机一次后固定）
+//   bfp    a_bogus 用的浏览器指纹（17 段，须与 Cookie 里的 dy_swidth/dy_sheight 屏幕尺寸自洽）
+//   bfpKey 生成 bfp 时用的屏幕尺寸（"宽x高"）；Cookie 里的设备档案变了就重生成，避免「几何随口报」
 //   webid  网页端每个 XHR 都带的 webid（= localStorage __tea_cache_tokens_6383 里的 user_unique_id）
 //   wAt    上次尝试从首页 HTML 抓 webid 的时间，避免每次搜索都白抓一次
-type DeviceInfo = { bfp?: string; webid?: string; wAt?: number; fakeMs?: string };
+type DeviceInfo = { bfp?: string; bfpKey?: string; webid?: string; wAt?: number; fakeMs?: string };
 const deviceMemo = new Map<string, DeviceInfo>();
-function randInt(min: number, max: number): number { return min + Math.floor(Math.random() * (max - min + 1)); }
-function genBrowserFp(platform = "Win32"): string {
-  const iw = randInt(1280, 1920);
-  const ih = randInt(720, 1080);
-  const ow = iw + randInt(24, 32);
-  const oh = ih + randInt(75, 90);
-  const sx = 0;
-  const sy = Math.random() < 0.5 ? 0 : 30;
-  const sw = randInt(1280, 1920);
-  const sh = randInt(720, 1080);
-  const aw = Math.min(sw, randInt(1280, 1920));
-  const ah = Math.min(sh, randInt(760, 1080));
-  return `${iw}|${ih}|${ow}|${oh}|${sx}|${sy}|0|0|${sw}|${sh}|${aw}|${ah}|${iw}|${ih}|24|24|${platform}`;
+// 屏幕尺寸取会话 Cookie 里的设备档案（登录 WebView 真实写入的 dy_swidth/dy_sheight），与 baseParams 同源。
+function screenSizeOf(cookies: Cookie[]): { w: number; h: number } {
+  const sw = parseInt(cookieValue(cookies, "dy_swidth"), 10);
+  const sh = parseInt(cookieValue(cookies, "dy_sheight"), 10);
+  return {
+    w: Number.isFinite(sw) && sw >= 320 && sw <= 8000 ? sw : 1920,
+    h: Number.isFinite(sh) && sh >= 320 && sh <= 8000 ? sh : 1080,
+  };
+}
+// 17 段 a_bogus 指纹：innerW|innerH|outerW|outerH|screenX|screenY|0|0|screenW|screenH|availW|availH|innerW|innerH|24|24|Win32。
+// 屏幕/窗口/视口必须互相自洽（否则 a_bogus 几何与服务端比对的会话档案对不上）：
+// 由屏幕尺寸推任务栏/窗口边框/浏览器顶栏，视口 = 屏宽 × (屏幕高 - 任务栏 - 顶栏)。
+function genBrowserFp(cookies: Cookie[], platform = "Win32"): string {
+  const { w, h } = screenSizeOf(cookies);
+  const availH = Math.max(h - 48, 1);
+  const innerH = Math.max(availH - 85, 1);
+  return `${w}|${innerH}|${w}|${availH}|0|0|0|0|${w}|${h}|${w}|${availH}|${w}|${innerH}|24|24|${platform}`;
+}
+function browserFpKey(cookies: Cookie[]): string {
+  const { w, h } = screenSizeOf(cookies);
+  return `${w}x${h}`;
 }
 async function deviceOf(context?: PluginInvocationContextV1): Promise<DeviceInfo> {
   const owner = context?.accountId || "local";
@@ -126,7 +136,7 @@ async function deviceOf(context?: PluginInvocationContextV1): Promise<DeviceInfo
     if (flare.storage?.open) {
       const snap = await flare.storage.open(FP_STORE).read();
       const saved = asObj(asObj(snap.values)?.[owner]);
-      if (saved) info = { bfp: str(saved.bfp) || undefined, webid: str(saved.webid) || undefined, wAt: numeric(saved.wAt), fakeMs: str(saved.fakeMs) || undefined };
+      if (saved) info = { bfp: str(saved.bfp) || undefined, bfpKey: str(saved.bfpKey) || undefined, webid: str(saved.webid) || undefined, wAt: numeric(saved.wAt), fakeMs: str(saved.fakeMs) || undefined };
     }
   } catch { /* ignore */ }
   deviceMemo.set(owner, info);
@@ -145,12 +155,9 @@ async function saveDevice(context: PluginInvocationContextV1 | undefined, patch:
 // 基础业务参数与真实网页抓包对齐（jiji262/douyin-downloader、mafqla/douyin-api 均按这一套）：
 // 屏幕/CPU/内存优先取登录会话下发的 Cookie，保证参数与 Cookie 里的设备档案一致。
 function baseParams(cookies: Cookie[]): Record<string, string | number> {
-  const sw = parseInt(cookieValue(cookies, "dy_swidth"), 10);
-  const sh = parseInt(cookieValue(cookies, "dy_sheight"), 10);
   const cpu = parseInt(cookieValue(cookies, "device_web_cpu_core"), 10);
   const mem = parseInt(cookieValue(cookies, "device_web_memory_size"), 10);
-  const screenW = Number.isFinite(sw) && sw > 200 && sw <= 8000 ? sw : 1920;
-  const screenH = Number.isFinite(sh) && sh > 200 && sh <= 8000 ? sh : 1080;
+  const { w: screenW, h: screenH } = screenSizeOf(cookies);
   return {
     device_platform: "webapp", aid: "6383", channel: "channel_pc_web", pc_client_type: 1,
     pc_libra_divert: "Windows", update_version_code: "170400", support_h265: 1, support_dash: 1,
@@ -246,9 +253,11 @@ async function ensureSessionMsToken(cookies: Cookie[], context?: PluginInvocatio
 }
 async function apiGet(path: string, params: Record<string, string | number>, cookies: Cookie[], context?: PluginInvocationContextV1, referer?: string, opts?: ApiOptions): Promise<Record<string, any>> {
   const dev = await deviceOf(context);
-  // 每台设备固定一枚真实形状的浏览器指纹；verify_check 重试时换新（freshFp）。
+  // 浏览器指纹必须与 Cookie 里的设备档案（dy_swidth/dy_sheight）一致：a_bogus 的几何就来自这里，
+  // 之前随机生成桌面尺寸、与参数里的 screen_width/height 对不上，是「指纹自相矛盾」的典型特征。
+  const fpKey = browserFpKey(cookies);
   let bfp = dev.bfp;
-  if (!bfp || opts?.freshFp) { bfp = genBrowserFp(); if (context) await saveDevice(context, { bfp }); }
+  if (!bfp || dev.bfpKey !== fpKey || opts?.freshFp) { bfp = genBrowserFp(cookies); if (context) await saveDevice(context, { bfp, bfpKey: fpKey }); }
   const p = { ...baseParams(cookies), ...params };
   // msToken 必须同时在 query 参数和 Cookie 里且值一致；Cookie 里没有时搜索走 mssdk 申请真 token，其余接口用稳定串兜底。
   let reqCookiesBase = cookies;
@@ -263,25 +272,40 @@ async function apiGet(path: string, params: Record<string, string | number>, coo
     }
   }
   p.msToken = ms;
-  delete p.verifyFp; delete p.fp;
+  delete p.verifyFp; delete p.fp; delete (p as any).uifid;
   // verifyFp/fp 只带真实签发的 s_v_web_id；不再伪造 verify_* 值（伪造值对不上任何签发记录，反而可疑）。
   const sV = cookieValue(cookies, "s_v_web_id") || cookieValue(cookies, "verifyFp");
   const verifyFp = sV.startsWith("verify_") ? sV : "";
-  // uifid 只认正式的 UIFID Cookie；UIFID_TEMP 是临时值，填进 uifid 参数/请求头会被网关当成异常会话。
-  const uifid = cookieValue(cookies, "UIFID");
-  if (uifid) p.uifid = uifid;
   // webid 是网页端请求必带参数（来自 localStorage，浏览器抓包与 a_bogus 签名都包含它）。
   const webid = cookieValue(cookies, "webid") || cookieValue(cookies, "user_unique_id") || dev.webid || "";
   if (webid) p.webid = webid;
-  // 真实网页把 verifyFp/fp 放在 a_bogus 之后（不参与签名），这里照做。
-  const trailing = verifyFp ? `verifyFp=${encodeURIComponent(verifyFp)}&fp=${encodeURIComponent(verifyFp)}` : "";
-  const { url } = signDouyinQuery(ORIGIN + path, p, UA, bfp, trailing);
+  // 搜索接口走页面完整尾部；其它接口保持 v0.1.28 已验证可用的参数形态（不冒险改动能用的请求）。
+  const isSearch = path.includes("/search/");
+  if (!isSearch) { const legacyUifid = cookieValue(cookies, "UIFID"); if (legacyUifid) p.uifid = legacyUifid; }
+  // a_bogus 及之前的部分：真实页面顺序是 [业务参数…msToken] → a_bogus → verifyFp → fp → uifid → timestamp → x-secsdk-web-signature。
+  const { parts } = signDouyinParts(p, UA, bfp);
+  if (verifyFp) { parts.push(["verifyFp", verifyFp]); parts.push(["fp", verifyFp]); }
+  // 尾部访客参数与 secsdk 签名（与线上页面逐字节一致的构造方式）：
+  // uifid 取 Cookie 访客 id（线上抓包顺序：UIFID 优先，其次 UIFID_TEMP）；签名 = md5(uifid_ts_SALT_整条查询串)。
+  const ui = isSearch ? pickUifid(cookies) : undefined;
+  let query = encodeFormPairs(parts);
+  const headers: Record<string, string> = {
+    "User-Agent": UA, Referer: referer || ORIGIN + "/", Accept: "application/json, text/plain, */*", "Accept-Language": "zh-CN,zh;q=0.9",
+  };
+  if (ui) {
+    const signed = signWebQuery(parts, ui.value);
+    query = signed.query;
+    // 请求头与页面 SDK 保持一致；宿主只允许可见 ASCII，不满足就只留在 query 里。
+    if (/^[\x21-\x7e]+$/.test(ui.value)) {
+      headers["uifid"] = ui.value;
+      headers["x-secsdk-web-signature"] = signed.signature;
+      headers["x-secsdk-web-expire"] = signed.timestamp;
+    }
+  }
+  const url = `${ORIGIN}${path}?${query}`;
   const sent = requestCookies(reqCookiesBase);
   const req = (redirect?: string): any => ({
-    method: "GET", url, cookies: sent,
-    headers: {
-      "User-Agent": UA, Referer: referer || ORIGIN + "/", Accept: "application/json, text/plain, */*", "Accept-Language": "zh-CN,zh;q=0.9",
-    },
+    method: "GET", url, cookies: sent, headers,
     timeoutMillis: REQUEST_TIMEOUT_MS,
     ...(redirect ? { redirect } : {}),
   });
@@ -904,13 +928,17 @@ async function searchPage(request: SearchPageRequestV1, context: PluginInvocatio
   const msInfo = await ensureSessionMsToken(cookies, context);
   let searchCookies = msInfo.cookies;
   const usersTab = request.tabId === "users";
-  const referer = ORIGIN + "/search/" + encodeURIComponent(keyword) + (usersTab ? "?type=user" : "?type=video");
+  // 真实来源页：综合搜索页不带 type；视频/用户兜底接口才分别对 ?type=video / ?type=user。
+  const searchBase = ORIGIN + "/search/" + encodeURIComponent(keyword);
+  const referer = usersTab ? searchBase + "?type=user" : searchBase;
+  const refererVideo = searchBase + "?type=video";
   const first = offset === 0;
   const diag: string[] = [];
   const state: { blocked: string } = { blocked: "" };
   // 网页端每个 XHR 都带 webid（localStorage 里的 user_unique_id）；能拿到就带上，拿不到不阻塞搜索。
   const webid = await ensureWebid(cookies, context);
-  diag.push(`env webid=${webid ? "yes" : "no"} uifid=${cookieValue(cookies, "UIFID") ? "yes" : "no"} verifyFp=${cookieValue(cookies, "s_v_web_id") ? "yes" : "no"} msToken=${msInfo.src}(${msInfo.token.length}) cookies=${cookies.length}→${searchCookies.length} ua=Chrome/${UA_VERSION}`);
+  const ui = pickUifid(cookies);
+  diag.push(`env bfp=${browserFpKey(cookies)} webid=${webid ? "yes" : "no"} uifid=${ui ? `${ui.name}(${ui.value.length})` : "no"} verifyFp=${cookieValue(cookies, "s_v_web_id") ? "yes" : "no"} webSign=${ui ? "yes" : "no"} msToken=${msInfo.src}(${msInfo.token.length}) cookies=${cookies.length}→${searchCookies.length} ua=Chrome/${UA_VERSION}`);
   const noteNil = (data: Record<string, any>, nil: SearchNil) => {
     if (nil.type === "verify_check" || nil.item === "verify_check") state.blocked = "verify";
     else if (numeric(data.status_code) === 2483 || nil.type === "need_login") state.blocked = "login";
@@ -930,20 +958,16 @@ async function searchPage(request: SearchPageRequestV1, context: PluginInvocatio
     need_filter_settings: first ? 1 : 0, list_type: "single",
     ...(searchId ? { search_id: searchId } : {}),
   };
-  // 综合搜索（只校验 a_bogus）：被 verify_check 清空时换一枚新浏览器指纹再试一次（偶发一次能过，
-  // 两次都被拦说明会话进了校验冷却，不再硬刷，避免越刷越糟）。
+  // 综合搜索：每次搜索只发一次请求。被 verify_check 时不再换指纹连发第二次——那只会把会话越刷越进校验冷却。
   const callGeneral = async (): Promise<Record<string, any> | undefined> => {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      state.blocked = "";
-      try {
-        const data = await apiGet("/aweme/v1/web/general/search/single/", generalParams, searchCookies, context, referer, attempt > 0 ? { freshFp: true } : undefined);
-        const nil = readSearchNil(data);
-        diag.push(`${attempt > 0 ? "[fresh-fp retry] " : ""}${searchDiagLine("/aweme/v1/web/general/search/single/", data, nil)}`);
-        noteNil(data, nil);
-        if (state.blocked !== "verify" || attempt === 1) return data;
-      } catch (e) { diag.push(`/aweme/v1/web/general/search/single/ error=${String(e).slice(0, 200)}`); return undefined; }
-    }
-    return undefined;
+    state.blocked = "";
+    try {
+      const data = await apiGet("/aweme/v1/web/general/search/single/", generalParams, searchCookies, context, referer);
+      const nil = readSearchNil(data);
+      diag.push(searchDiagLine("/aweme/v1/web/general/search/single/", data, nil));
+      noteNil(data, nil);
+      return data;
+    } catch (e) { diag.push(`/aweme/v1/web/general/search/single/ error=${String(e).slice(0, 200)}`); return undefined; }
   };
 
   if (usersTab) {
@@ -993,7 +1017,7 @@ async function searchPage(request: SearchPageRequestV1, context: PluginInvocatio
         pc_search_top_1_params: '{"enable_ai_search_top_1":1}',
         ...(searchId ? { search_id: searchId } : {}),
       };
-      const data = await apiGet("/aweme/v1/web/search/item/", params, searchCookies, context, referer);
+      const data = await apiGet("/aweme/v1/web/search/item/", params, searchCookies, context, refererVideo);
       const nil = readSearchNil(data);
       diag.push(searchDiagLine("/aweme/v1/web/search/item/", data, nil));
       noteNil(data, nil);

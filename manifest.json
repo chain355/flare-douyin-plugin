@@ -3,7 +3,7 @@
   "schemaVersion": 1,
   "apiVersion": 2,
   "id": "dev.maxlec.douyin",
-  "version": "0.1.28",
+  "version": "0.1.29",
   "defaultLocale": "zh-Hans",
   "name": {
     "key": "plugin.name",
