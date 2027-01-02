@@ -3,8 +3,13 @@ import { fetchRealMsToken } from "./mstoken";
 
 const ORIGIN = "https://www.douyin.com";
 const HOST = "www.douyin.com";
-const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const FP = "1920|1080|1920|1080|0|0|0|0|0|0|0|0|0|0|0|0|Win32";
+// 与 Flare 登录 WebView 的桌面 UA（WebCookieLoginScreen.DESKTOP_LOGIN_USER_AGENT = Chrome/142）保持一致：
+// Cookie/msToken 由这个 UA 签发，请求换别的版本会让风控觉得「会话与客户端对不上」。
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
+const UA_VERSION = "142.0.0.0";
+// a_bogus 的浏览器指纹（17 段：inner|outer|screen|avail|滚动条|平台），按真实 Chrome 形状随机生成一次并持久化。
+// 旧版写死 "1920|1080|1920|1080|0|0|...|0|Win32"（后面全是 0）不像真实浏览器，疑似风控诱因之一。
+const FP_STORE = "douyinDevice";
 const CAPABILITIES = {
   "flare.datasource.timeline/v1": ["page"],
   "flare.datasource.profile/v1": ["byId", "byHandle", "timeline"],
@@ -26,6 +31,8 @@ let callStartedAt = 0;
 // 两次联网刷新之间的最小间隔，避免连续下拉刷新叠加出多次重请求。
 const REFRESH_MIN_INTERVAL_MS = 20_000;
 const PER_AUTHOR_COUNT = 6;
+// 登录校验通过后，等待页面 JS 写入 s_v_web_id / UIFID 的最长时间。
+const LOGIN_COOKIE_WAIT_MS = 12_000;
 
 type Cookie = { name: string; value: string };
 type FollowUser = { id: string; secUid: string; name: string; avatar?: string };
@@ -76,36 +83,102 @@ async function updateCookies(headers: Record<string, string[]>, context: PluginI
   } catch { /* best effort */ }
 }
 
-function baseParams(): Record<string, string | number> {
+// 设备环境（按账号持久化在 douyinDevice 存储里）：
+//   bfp    a_bogus 用的浏览器指纹（真实 Chrome 形状，随机一次后固定）
+//   webid  网页端每个 XHR 都带的 webid（= localStorage __tea_cache_tokens_6383 里的 user_unique_id）
+//   wAt    上次尝试从首页 HTML 抓 webid 的时间，避免每次搜索都白抓一次
+type DeviceInfo = { bfp?: string; webid?: string; wAt?: number };
+const deviceMemo = new Map<string, DeviceInfo>();
+function randInt(min: number, max: number): number { return min + Math.floor(Math.random() * (max - min + 1)); }
+function genBrowserFp(platform = "Win32"): string {
+  const iw = randInt(1280, 1920);
+  const ih = randInt(720, 1080);
+  const ow = iw + randInt(24, 32);
+  const oh = ih + randInt(75, 90);
+  const sx = 0;
+  const sy = Math.random() < 0.5 ? 0 : 30;
+  const sw = randInt(1280, 1920);
+  const sh = randInt(720, 1080);
+  const aw = Math.min(sw, randInt(1280, 1920));
+  const ah = Math.min(sh, randInt(760, 1080));
+  return `${iw}|${ih}|${ow}|${oh}|${sx}|${sy}|0|0|${sw}|${sh}|${aw}|${ah}|${iw}|${ih}|24|24|${platform}`;
+}
+async function deviceOf(context?: PluginInvocationContextV1): Promise<DeviceInfo> {
+  const owner = context?.accountId || "local";
+  const memo = deviceMemo.get(owner);
+  if (memo) return memo;
+  let info: DeviceInfo = {};
+  try {
+    if (flare.storage?.open) {
+      const snap = await flare.storage.open(FP_STORE).read();
+      const saved = asObj(asObj(snap.values)?.[owner]);
+      if (saved) info = { bfp: str(saved.bfp) || undefined, webid: str(saved.webid) || undefined, wAt: numeric(saved.wAt) };
+    }
+  } catch { /* ignore */ }
+  deviceMemo.set(owner, info);
+  return info;
+}
+async function saveDevice(context: PluginInvocationContextV1 | undefined, patch: Partial<DeviceInfo>): Promise<void> {
+  const owner = context?.accountId || "local";
+  const cur = await deviceOf(context);
+  const next: DeviceInfo = { ...cur, ...patch };
+  deviceMemo.set(owner, next);
+  try {
+    if (flare.storage?.open) await flare.storage.open(FP_STORE).write({ set: { [owner]: next as unknown as JsonValue } });
+  } catch { /* ignore */ }
+}
+
+// 基础业务参数与真实网页抓包对齐（jiji262/douyin-downloader、mafqla/douyin-api 均按这一套）：
+// 屏幕/CPU/内存优先取登录会话下发的 Cookie，保证参数与 Cookie 里的设备档案一致。
+function baseParams(cookies: Cookie[]): Record<string, string | number> {
+  const sw = parseInt(cookieValue(cookies, "dy_swidth"), 10);
+  const sh = parseInt(cookieValue(cookies, "dy_sheight"), 10);
+  const cpu = parseInt(cookieValue(cookies, "device_web_cpu_core"), 10);
+  const mem = parseInt(cookieValue(cookies, "device_web_memory_size"), 10);
+  const screenW = Number.isFinite(sw) && sw > 200 && sw <= 8000 ? sw : 1920;
+  const screenH = Number.isFinite(sh) && sh > 200 && sh <= 8000 ? sh : 1080;
   return {
     device_platform: "webapp", aid: "6383", channel: "channel_pc_web", pc_client_type: 1,
+    pc_libra_divert: "Windows", update_version_code: "170400", support_h265: 1, support_dash: 1,
     publish_video_strategy_type: 2, version_code: "290100", version_name: "29.1.0",
-    cookie_enabled: "true", screen_width: 1920, screen_height: 1080,
+    cookie_enabled: "true", screen_width: screenW, screen_height: screenH,
     browser_language: "zh-CN", browser_platform: "Win32", browser_name: "Chrome",
-    browser_version: "131.0.0.0", browser_online: "true", engine_name: "Blink",
-    engine_version: "131.0.0.0", os_name: "Windows", os_version: "10", cpu_core_num: 8,
-    pc_libra_divert: "Windows", device_memory: 8, platform: "PC", downlink: 10, effective_type: "4g", round_trip_time: 100,
+    browser_version: UA_VERSION, browser_online: "true", engine_name: "Blink",
+    engine_version: UA_VERSION, os_name: "Windows", os_version: "10",
+    cpu_core_num: Number.isFinite(cpu) && cpu > 0 && cpu <= 256 ? cpu : 8,
+    device_memory: Number.isFinite(mem) && mem > 0 && mem <= 256 ? mem : 8,
+    platform: "PC", downlink: 10, effective_type: "4g", round_trip_time: 100,
     msToken: "",
   };
 }
-async function apiGet(path: string, params: Record<string, string | number>, cookies: Cookie[], context?: PluginInvocationContextV1, referer?: string): Promise<Record<string, any>> {
-  const p = { ...baseParams(), ...params };
+type ApiOptions = { freshFp?: boolean };
+async function apiGet(path: string, params: Record<string, string | number>, cookies: Cookie[], context?: PluginInvocationContextV1, referer?: string, opts?: ApiOptions): Promise<Record<string, any>> {
+  const dev = await deviceOf(context);
+  // 每台设备固定一枚真实形状的浏览器指纹；verify_check 重试时换新（freshFp）。
+  let bfp = dev.bfp;
+  if (!bfp || opts?.freshFp) { bfp = genBrowserFp(); if (context) await saveDevice(context, { bfp }); }
+  const p = { ...baseParams(cookies), ...params };
   let ms = cookieValue(cookies, "msToken");
   // 搜索接口额外校验 msToken：优先用本会话 Cookie 里绑定的那个；确实没有时才向 mssdk 申请一个。
   if (!ms && path.includes("/search/")) ms = await fetchRealMsToken();
   if (ms) p.msToken = ms; else if (!p.msToken) p.msToken = fakeToken();
-  const verifyFp = str(p.verifyFp) || cookieValue(cookies, "s_v_web_id");
   delete p.verifyFp; delete p.fp;
-  const uifid = cookieValue(cookies, "UIFID") || cookieValue(cookies, "UIFID_TEMP");
+  // verifyFp/fp 只带真实签发的 s_v_web_id；不再伪造 verify_* 值（伪造值对不上任何签发记录，反而可疑）。
+  const sV = cookieValue(cookies, "s_v_web_id") || cookieValue(cookies, "verifyFp");
+  const verifyFp = sV.startsWith("verify_") ? sV : "";
+  // uifid 只认正式的 UIFID Cookie；UIFID_TEMP 是临时值，填进 uifid 参数/请求头会被网关当成异常会话。
+  const uifid = cookieValue(cookies, "UIFID");
   if (uifid) p.uifid = uifid;
+  // webid 是网页端请求必带参数（来自 localStorage，浏览器抓包与 a_bogus 签名都包含它）。
+  const webid = cookieValue(cookies, "webid") || cookieValue(cookies, "user_unique_id") || dev.webid || "";
+  if (webid) p.webid = webid;
   // 真实网页把 verifyFp/fp 放在 a_bogus 之后（不参与签名），这里照做。
   const trailing = verifyFp ? `verifyFp=${encodeURIComponent(verifyFp)}&fp=${encodeURIComponent(verifyFp)}` : "";
-  const { url } = signDouyinQuery(ORIGIN + path, p, UA, FP, trailing);
+  const { url } = signDouyinQuery(ORIGIN + path, p, UA, bfp, trailing);
   const res = await flare.http.request({
     method: "GET", url, cookies: cookies.map((c) => ({ name: c.name, value: c.value })),
     headers: {
       "User-Agent": UA, Referer: referer || ORIGIN + "/", Accept: "application/json, text/plain, */*", "Accept-Language": "zh-CN,zh;q=0.9",
-      "x-tt-argus": "1", ...(uifid ? { uifid } : {}),
     },
     timeoutMillis: REQUEST_TIMEOUT_MS,
   });
@@ -115,31 +188,29 @@ async function apiGet(path: string, params: Record<string, string | number>, coo
   try { return asObj(JSON.parse(res.body)) || {}; } catch { fail("InvalidResponse", "error.json", "抖音响应不是有效 JSON"); }
   return {};
 }
-// 抖音网页端每个请求都会带 verifyFp / fp（值同 s_v_web_id Cookie，形如 verify_<36进制毫秒>_<rand>_...）。
-// 登录 WebView 往往来不及写入这个 JS 生成的 Cookie，而搜索接口缺了它会被风控判成空结果
-// （HTTP 200、status_code=0、data=[]、search_nil_info.search_nil_type=verify_check）。
-const FP_STORE = "douyinDevice";
-function makeVerifyFp(): string {
-  const alnum = "abcdefghijklmnopqrstuvwxyz0123456789";
-  const rnd = (n: number) => { let out = ""; for (let i = 0; i < n; i++) out += alnum[Math.floor(Math.random() * alnum.length)]; return out; };
-  return `verify_${Date.now().toString(36)}_${rnd(8)}_${rnd(4)}_${rnd(4)}_${rnd(4)}_${rnd(12)}`;
-}
-async function ensureVerifyFp(cookies: Cookie[], context: PluginInvocationContextV1): Promise<string> {
-  const existing = cookieValue(cookies, "s_v_web_id") || cookieValue(cookies, "verifyFp");
-  if (existing && existing.startsWith("verify_")) return existing;
-  const owner = context.accountId || "local";
+// webid 抓取：先看 Cookie（webid / user_unique_id），再看本地缓存；都没有时用当前登录 Cookie 抓一次首页 HTML，
+// 从 SSR 数据里的 "user_unique_id":"<数字>" 提取并缓存 6 小时（拿不到就跳过，不带该参数）。
+async function ensureWebid(cookies: Cookie[], context: PluginInvocationContextV1): Promise<string> {
+  const fromCookie = cookieValue(cookies, "webid") || cookieValue(cookies, "user_unique_id");
+  if (fromCookie) return fromCookie;
+  const dev = await deviceOf(context);
+  if (dev.webid) return dev.webid;
+  if (dev.wAt && Date.now() - dev.wAt < 6 * 3600_000) return "";
+  await saveDevice(context, { wAt: Date.now() });
   try {
-    if (flare.storage?.open) {
-      const snap = await flare.storage.open(FP_STORE).read();
-      const saved = str(asObj(asObj(snap.values)?.[owner])?.fp);
-      if (saved) return saved;
+    const res = await flare.http.request({
+      method: "GET", url: ORIGIN + "/?recommend=1",
+      cookies: cookies.map((c) => ({ name: c.name, value: c.value })),
+      headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "zh-CN,zh;q=0.9" },
+      timeoutMillis: 6000,
+    });
+    if (res.status >= 200 && res.status < 300) {
+      const body = res.body || "";
+      const m = /\\?"user_unique_id\\?":\\?"(\d+)\\?"/.exec(body) || /user_unique_id["\\:]+(\d+)/.exec(body);
+      if (m && m[1]) { await saveDevice(context, { webid: m[1] }); return m[1]; }
     }
-  } catch { /* ignore */ }
-  const fp = makeVerifyFp();
-  try {
-    if (flare.storage?.open) await flare.storage.open(FP_STORE).write({ set: { [owner]: { fp } as JsonValue } });
-  } catch { /* ignore */ }
-  return fp;
+  } catch { /* 首页是挑战页时拿不到，忽略 */ }
+  return "";
 }
 
 function fakeToken(): string {
@@ -693,7 +764,7 @@ function searchDiagLine(path: string, data: Record<string, any>, nil: SearchNil)
 const SEARCH_VERIFY_HINT = "抖音搜索被风控验证拦截（verify_check）：接口返回 200 但结果被清空。请用登录该账号的浏览器（或手机抖音/网页版 www.douyin.com）搜索一次并完成弹出的验证，等几分钟后再回来重试，期间不要连续搜索。";
 const SEARCH_LOGIN_HINT = "抖音搜索不认可当前登录态（need_login / 2483）：请重新登录该抖音账号后再搜索。";
 function searchCookieSummary(cookies: Cookie[]): string {
-  return `Cookie数=${cookies.length}，含msToken=${cookieValue(cookies, "msToken").length}，含s_v_web_id=${cookieValue(cookies, "s_v_web_id") ? "是" : "否"}，names=${cookies.map((c) => c.name).join(",")}。`;
+  return `Cookie数=${cookies.length}，含msToken=${cookieValue(cookies, "msToken").length}，含s_v_web_id=${cookieValue(cookies, "s_v_web_id") ? "是" : "否"}，含UIFID=${cookieValue(cookies, "UIFID") ? "是" : "否"}，含UIFID_TEMP=${cookieValue(cookies, "UIFID_TEMP") ? "是" : "否"}，names=${cookies.map((c) => c.name).join(",")}。`;
 }
 
 // 抖音网页端搜索有三条接口：
@@ -712,14 +783,16 @@ async function searchPage(request: SearchPageRequestV1, context: PluginInvocatio
   const [cursorText, searchIdRaw] = rawCursor.split("|");
   const offset = Math.max(0, parseInt(cursorText || "0", 10) || 0);
   const searchId = str(searchIdRaw);
-  // 网页端每个 XHR 都成对带 verifyFp/fp（= s_v_web_id Cookie）；WebView 登录时这个 JS Cookie 常常没落下，补一枚并保持稳定。
-  const fp = await ensureVerifyFp(cookies, context);
-  const searchCookies: Cookie[] = cookieValue(cookies, "s_v_web_id") ? cookies : [...cookies, { name: "s_v_web_id", value: fp }];
+  // 不再往 Cookie 里伪造 s_v_web_id：verifyFp/fp 只在会话里真有抖音签发的 s_v_web_id 时才带（见 apiGet）。
+  const searchCookies = cookies;
   const usersTab = request.tabId === "users";
   const referer = ORIGIN + "/search/" + encodeURIComponent(keyword) + (usersTab ? "?type=user" : "?type=video");
   const first = offset === 0;
   const diag: string[] = [];
-  const state: { blocked: "verify" | "login" | "" } = { blocked: "" };
+  const state: { blocked: string } = { blocked: "" };
+  // 网页端每个 XHR 都带 webid（localStorage 里的 user_unique_id）；能拿到就带上，拿不到不阻塞搜索。
+  const webid = await ensureWebid(cookies, context);
+  diag.push(`env webid=${webid ? "yes" : "no"} uifid=${cookieValue(cookies, "UIFID") ? "yes" : "no"} verifyFp=${cookieValue(cookies, "s_v_web_id") ? "yes" : "no"} ua=Chrome/${UA_VERSION}`);
   const noteNil = (data: Record<string, any>, nil: SearchNil) => {
     if (nil.type === "verify_check" || nil.item === "verify_check") state.blocked = "verify";
     else if (numeric(data.status_code) === 2483 || nil.type === "need_login") state.blocked = "login";
@@ -739,19 +812,31 @@ async function searchPage(request: SearchPageRequestV1, context: PluginInvocatio
     need_filter_settings: first ? 1 : 0, list_type: "single",
     ...(searchId ? { search_id: searchId } : {}),
   };
+  // 综合搜索（只校验 a_bogus）：被 verify_check 清空时换一枚新浏览器指纹再试一次（偶发一次能过，
+  // 两次都被拦说明会话进了校验冷却，不再硬刷，避免越刷越糟）。
+  const callGeneral = async (): Promise<Record<string, any> | undefined> => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      state.blocked = "";
+      try {
+        const data = await apiGet("/aweme/v1/web/general/search/single/", generalParams, searchCookies, context, referer, attempt > 0 ? { freshFp: true } : undefined);
+        const nil = readSearchNil(data);
+        diag.push(`${attempt > 0 ? "[fresh-fp retry] " : ""}${searchDiagLine("/aweme/v1/web/general/search/single/", data, nil)}`);
+        noteNil(data, nil);
+        if (state.blocked !== "verify" || attempt === 1) return data;
+      } catch (e) { diag.push(`/aweme/v1/web/general/search/single/ error=${String(e).slice(0, 200)}`); return undefined; }
+    }
+    return undefined;
+  };
 
   if (usersTab) {
     // 用户 tab：先从综合结果里挑用户卡片；挑不到再试专门的用户搜索接口（需要 secsdk 签名，通常拿不到）。
     let sawAnything = false;
-    try {
-      const data = await apiGet("/aweme/v1/web/general/search/single/", generalParams, searchCookies, context, referer);
+    const generalData = await callGeneral();
+    if (generalData) {
       sawAnything = true;
-      const nil = readSearchNil(data);
-      diag.push(searchDiagLine("/aweme/v1/web/general/search/single/", data, nil));
-      noteNil(data, nil);
-      const users = collectSearchUsers(data);
-      if (users.length) return { items: users, ...nextCursorOf(data) };
-    } catch (e) { diag.push(`/aweme/v1/web/general/search/single/ error=${String(e).slice(0, 200)}`); }
+      const users = collectSearchUsers(generalData);
+      if (users.length) return { items: users, ...nextCursorOf(generalData) };
+    }
     if (state.blocked === "") {
       const params: Record<string, string | number> = {
         search_channel: "aweme_user_web", enable_history: 1, keyword, search_source: "normal_search", query_correct_type: 1,
@@ -774,16 +859,13 @@ async function searchPage(request: SearchPageRequestV1, context: PluginInvocatio
   }
 
   // 视频 tab：先走综合搜索（只要 a_bogus），无结果再兜底试视频接口。
-  try {
-    const data = await apiGet("/aweme/v1/web/general/search/single/", generalParams, searchCookies, context, referer);
-    const nil = readSearchNil(data);
-    diag.push(searchDiagLine("/aweme/v1/web/general/search/single/", data, nil));
-    noteNil(data, nil);
-    const posts = collectSearchPosts(data);
+  const generalData = await callGeneral();
+  if (generalData) {
+    const posts = collectSearchPosts(generalData);
     if (posts.length) {
-      return { items: posts.map((post) => ({ type: "post", post } as TimelineItemV1)), ...nextCursorOf(data) };
+      return { items: posts.map((post) => ({ type: "post", post } as TimelineItemV1)), ...nextCursorOf(generalData) };
     }
-  } catch (e) { diag.push(`/aweme/v1/web/general/search/single/ error=${String(e).slice(0, 200)}`); }
+  }
 
   if (state.blocked === "") {
     try {
@@ -815,8 +897,21 @@ defineFlareSocialPlugin({
         const rawCookies = request.cookies.cookies.filter((c) => c.value && (c.sourceUrl === probe || c.sourceUrl.startsWith(context.origin)));
         const cookies = rawCookies.map(({ name, value }) => ({ name, value }));
         if (!cookieValue(cookies, "sessionid") && !cookieValue(cookies, "sessionid_ss")) return { type: "pending" };
-        const profile = await profileSelf(cookies, context);
-        if (!profile) return { type: "pending" };
+        // 登录成功那一刻 WebView 往往只写完 sessionid 等 5 个 Cookie，页面里的 security-sdk 还没把
+        // s_v_web_id / UIFID 等 JS Cookie 写下来；立刻收尾会丢掉这些 Cookie，搜索等风控接口随后被 verify_check 清空。
+        // 所以校验通过后再多等一会（最多 LOGIN_COOKIE_WAIT_MS），等它们出现再落库；超时也照常完成登录。
+        const pending = asObj(request.pendingPayload) || {};
+        let profile: ProfileV1 | undefined = asObj(pending.profile) ? (pending.profile as unknown as ProfileV1) : undefined;
+        let waitSince = numeric(pending.waitSince) ?? 0;
+        if (!profile) {
+          profile = await profileSelf(cookies, context);
+          if (!profile) return { type: "pending" };
+          waitSince = Date.now();
+        }
+        const hasJsCookies = !!cookieValue(cookies, "s_v_web_id") && !!cookieValue(cookies, "UIFID");
+        if (!hasJsCookies && Date.now() - waitSince < LOGIN_COOKIE_WAIT_MS) {
+          return { type: "pending", pendingPayload: { waitSince, profile: profile as unknown as JsonValue } };
+        }
         const cookieMap = new Map<string, string>();
         for (const c of cookies) cookieMap.set(c.name, c.value);
         // 登录刚完成时 WebView 往往只来得及写入 sessionid 等 5 个 Cookie，补齐首页下发的设备 Cookie 与真实 msToken。

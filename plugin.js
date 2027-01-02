@@ -3370,8 +3370,9 @@
   // src/plugin.ts
   var ORIGIN = "https://www.douyin.com";
   var HOST = "www.douyin.com";
-  var UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-  var FP = "1920|1080|1920|1080|0|0|0|0|0|0|0|0|0|0|0|0|Win32";
+  var UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
+  var UA_VERSION = "142.0.0.0";
+  var FP_STORE = "douyinDevice";
   var CAPABILITIES = {
     "flare.datasource.timeline/v1": ["page"],
     "flare.datasource.profile/v1": ["byId", "byHandle", "timeline"],
@@ -3389,6 +3390,7 @@
   var callStartedAt = 0;
   var REFRESH_MIN_INTERVAL_MS = 2e4;
   var PER_AUTHOR_COUNT = 6;
+  var LOGIN_COOKIE_WAIT_MS = 12e3;
   function fail(code, key, message) {
     throw flare.error({ code, message: { key, value: message } });
   }
@@ -3443,30 +3445,82 @@
     } catch {
     }
   }
-  function baseParams() {
+  var deviceMemo = /* @__PURE__ */ new Map();
+  function randInt(min, max) {
+    return min + Math.floor(Math.random() * (max - min + 1));
+  }
+  function genBrowserFp(platform = "Win32") {
+    const iw = randInt(1280, 1920);
+    const ih = randInt(720, 1080);
+    const ow = iw + randInt(24, 32);
+    const oh = ih + randInt(75, 90);
+    const sx = 0;
+    const sy = Math.random() < 0.5 ? 0 : 30;
+    const sw = randInt(1280, 1920);
+    const sh = randInt(720, 1080);
+    const aw = Math.min(sw, randInt(1280, 1920));
+    const ah = Math.min(sh, randInt(760, 1080));
+    return `${iw}|${ih}|${ow}|${oh}|${sx}|${sy}|0|0|${sw}|${sh}|${aw}|${ah}|${iw}|${ih}|24|24|${platform}`;
+  }
+  async function deviceOf(context) {
+    const owner = context?.accountId || "local";
+    const memo = deviceMemo.get(owner);
+    if (memo) return memo;
+    let info = {};
+    try {
+      if (flare.storage?.open) {
+        const snap = await flare.storage.open(FP_STORE).read();
+        const saved = asObj(asObj(snap.values)?.[owner]);
+        if (saved) info = { bfp: str(saved.bfp) || void 0, webid: str(saved.webid) || void 0, wAt: numeric(saved.wAt) };
+      }
+    } catch {
+    }
+    deviceMemo.set(owner, info);
+    return info;
+  }
+  async function saveDevice(context, patch) {
+    const owner = context?.accountId || "local";
+    const cur = await deviceOf(context);
+    const next = { ...cur, ...patch };
+    deviceMemo.set(owner, next);
+    try {
+      if (flare.storage?.open) await flare.storage.open(FP_STORE).write({ set: { [owner]: next } });
+    } catch {
+    }
+  }
+  function baseParams(cookies) {
+    const sw = parseInt(cookieValue(cookies, "dy_swidth"), 10);
+    const sh = parseInt(cookieValue(cookies, "dy_sheight"), 10);
+    const cpu = parseInt(cookieValue(cookies, "device_web_cpu_core"), 10);
+    const mem = parseInt(cookieValue(cookies, "device_web_memory_size"), 10);
+    const screenW = Number.isFinite(sw) && sw > 200 && sw <= 8e3 ? sw : 1920;
+    const screenH = Number.isFinite(sh) && sh > 200 && sh <= 8e3 ? sh : 1080;
     return {
       device_platform: "webapp",
       aid: "6383",
       channel: "channel_pc_web",
       pc_client_type: 1,
+      pc_libra_divert: "Windows",
+      update_version_code: "170400",
+      support_h265: 1,
+      support_dash: 1,
       publish_video_strategy_type: 2,
       version_code: "290100",
       version_name: "29.1.0",
       cookie_enabled: "true",
-      screen_width: 1920,
-      screen_height: 1080,
+      screen_width: screenW,
+      screen_height: screenH,
       browser_language: "zh-CN",
       browser_platform: "Win32",
       browser_name: "Chrome",
-      browser_version: "131.0.0.0",
+      browser_version: UA_VERSION,
       browser_online: "true",
       engine_name: "Blink",
-      engine_version: "131.0.0.0",
+      engine_version: UA_VERSION,
       os_name: "Windows",
       os_version: "10",
-      cpu_core_num: 8,
-      pc_libra_divert: "Windows",
-      device_memory: 8,
+      cpu_core_num: Number.isFinite(cpu) && cpu > 0 && cpu <= 256 ? cpu : 8,
+      device_memory: Number.isFinite(mem) && mem > 0 && mem <= 256 ? mem : 8,
       platform: "PC",
       downlink: 10,
       effective_type: "4g",
@@ -3474,19 +3528,28 @@
       msToken: ""
     };
   }
-  async function apiGet(path, params, cookies, context, referer) {
-    const p = { ...baseParams(), ...params };
+  async function apiGet(path, params, cookies, context, referer, opts) {
+    const dev = await deviceOf(context);
+    let bfp = dev.bfp;
+    if (!bfp || opts?.freshFp) {
+      bfp = genBrowserFp();
+      if (context) await saveDevice(context, { bfp });
+    }
+    const p = { ...baseParams(cookies), ...params };
     let ms = cookieValue(cookies, "msToken");
     if (!ms && path.includes("/search/")) ms = await fetchRealMsToken();
     if (ms) p.msToken = ms;
     else if (!p.msToken) p.msToken = fakeToken();
-    const verifyFp = str(p.verifyFp) || cookieValue(cookies, "s_v_web_id");
     delete p.verifyFp;
     delete p.fp;
-    const uifid = cookieValue(cookies, "UIFID") || cookieValue(cookies, "UIFID_TEMP");
+    const sV = cookieValue(cookies, "s_v_web_id") || cookieValue(cookies, "verifyFp");
+    const verifyFp = sV.startsWith("verify_") ? sV : "";
+    const uifid = cookieValue(cookies, "UIFID");
     if (uifid) p.uifid = uifid;
+    const webid = cookieValue(cookies, "webid") || cookieValue(cookies, "user_unique_id") || dev.webid || "";
+    if (webid) p.webid = webid;
     const trailing = verifyFp ? `verifyFp=${encodeURIComponent(verifyFp)}&fp=${encodeURIComponent(verifyFp)}` : "";
-    const { url } = signDouyinQuery(ORIGIN + path, p, UA, FP, trailing);
+    const { url } = signDouyinQuery(ORIGIN + path, p, UA, bfp, trailing);
     const res = await flare.http.request({
       method: "GET",
       url,
@@ -3495,9 +3558,7 @@
         "User-Agent": UA,
         Referer: referer || ORIGIN + "/",
         Accept: "application/json, text/plain, */*",
-        "Accept-Language": "zh-CN,zh;q=0.9",
-        "x-tt-argus": "1",
-        ...uifid ? { uifid } : {}
+        "Accept-Language": "zh-CN,zh;q=0.9"
       },
       timeoutMillis: REQUEST_TIMEOUT_MS
     });
@@ -3511,34 +3572,32 @@
     }
     return {};
   }
-  var FP_STORE = "douyinDevice";
-  function makeVerifyFp() {
-    const alnum = "abcdefghijklmnopqrstuvwxyz0123456789";
-    const rnd = (n) => {
-      let out = "";
-      for (let i = 0; i < n; i++) out += alnum[Math.floor(Math.random() * alnum.length)];
-      return out;
-    };
-    return `verify_${Date.now().toString(36)}_${rnd(8)}_${rnd(4)}_${rnd(4)}_${rnd(4)}_${rnd(12)}`;
-  }
-  async function ensureVerifyFp(cookies, context) {
-    const existing = cookieValue(cookies, "s_v_web_id") || cookieValue(cookies, "verifyFp");
-    if (existing && existing.startsWith("verify_")) return existing;
-    const owner = context.accountId || "local";
+  async function ensureWebid(cookies, context) {
+    const fromCookie = cookieValue(cookies, "webid") || cookieValue(cookies, "user_unique_id");
+    if (fromCookie) return fromCookie;
+    const dev = await deviceOf(context);
+    if (dev.webid) return dev.webid;
+    if (dev.wAt && Date.now() - dev.wAt < 6 * 36e5) return "";
+    await saveDevice(context, { wAt: Date.now() });
     try {
-      if (flare.storage?.open) {
-        const snap = await flare.storage.open(FP_STORE).read();
-        const saved = str(asObj(asObj(snap.values)?.[owner])?.fp);
-        if (saved) return saved;
+      const res = await flare.http.request({
+        method: "GET",
+        url: ORIGIN + "/?recommend=1",
+        cookies: cookies.map((c) => ({ name: c.name, value: c.value })),
+        headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "zh-CN,zh;q=0.9" },
+        timeoutMillis: 6e3
+      });
+      if (res.status >= 200 && res.status < 300) {
+        const body = res.body || "";
+        const m = /\\?"user_unique_id\\?":\\?"(\d+)\\?"/.exec(body) || /user_unique_id["\\:]+(\d+)/.exec(body);
+        if (m && m[1]) {
+          await saveDevice(context, { webid: m[1] });
+          return m[1];
+        }
       }
     } catch {
     }
-    const fp = makeVerifyFp();
-    try {
-      if (flare.storage?.open) await flare.storage.open(FP_STORE).write({ set: { [owner]: { fp } } });
-    } catch {
-    }
-    return fp;
+    return "";
   }
   function fakeToken() {
     const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -4144,7 +4203,7 @@
   var SEARCH_VERIFY_HINT = "\u6296\u97F3\u641C\u7D22\u88AB\u98CE\u63A7\u9A8C\u8BC1\u62E6\u622A\uFF08verify_check\uFF09\uFF1A\u63A5\u53E3\u8FD4\u56DE 200 \u4F46\u7ED3\u679C\u88AB\u6E05\u7A7A\u3002\u8BF7\u7528\u767B\u5F55\u8BE5\u8D26\u53F7\u7684\u6D4F\u89C8\u5668\uFF08\u6216\u624B\u673A\u6296\u97F3/\u7F51\u9875\u7248 www.douyin.com\uFF09\u641C\u7D22\u4E00\u6B21\u5E76\u5B8C\u6210\u5F39\u51FA\u7684\u9A8C\u8BC1\uFF0C\u7B49\u51E0\u5206\u949F\u540E\u518D\u56DE\u6765\u91CD\u8BD5\uFF0C\u671F\u95F4\u4E0D\u8981\u8FDE\u7EED\u641C\u7D22\u3002";
   var SEARCH_LOGIN_HINT = "\u6296\u97F3\u641C\u7D22\u4E0D\u8BA4\u53EF\u5F53\u524D\u767B\u5F55\u6001\uFF08need_login / 2483\uFF09\uFF1A\u8BF7\u91CD\u65B0\u767B\u5F55\u8BE5\u6296\u97F3\u8D26\u53F7\u540E\u518D\u641C\u7D22\u3002";
   function searchCookieSummary(cookies) {
-    return `Cookie\u6570=${cookies.length}\uFF0C\u542BmsToken=${cookieValue(cookies, "msToken").length}\uFF0C\u542Bs_v_web_id=${cookieValue(cookies, "s_v_web_id") ? "\u662F" : "\u5426"}\uFF0Cnames=${cookies.map((c) => c.name).join(",")}\u3002`;
+    return `Cookie\u6570=${cookies.length}\uFF0C\u542BmsToken=${cookieValue(cookies, "msToken").length}\uFF0C\u542Bs_v_web_id=${cookieValue(cookies, "s_v_web_id") ? "\u662F" : "\u5426"}\uFF0C\u542BUIFID=${cookieValue(cookies, "UIFID") ? "\u662F" : "\u5426"}\uFF0C\u542BUIFID_TEMP=${cookieValue(cookies, "UIFID_TEMP") ? "\u662F" : "\u5426"}\uFF0Cnames=${cookies.map((c) => c.name).join(",")}\u3002`;
   }
   async function searchPage(request, context) {
     const cookies = (await readSession(context)).cookies;
@@ -4155,13 +4214,14 @@
     const [cursorText, searchIdRaw] = rawCursor.split("|");
     const offset = Math.max(0, parseInt(cursorText || "0", 10) || 0);
     const searchId = str(searchIdRaw);
-    const fp = await ensureVerifyFp(cookies, context);
-    const searchCookies = cookieValue(cookies, "s_v_web_id") ? cookies : [...cookies, { name: "s_v_web_id", value: fp }];
+    const searchCookies = cookies;
     const usersTab = request.tabId === "users";
     const referer = ORIGIN + "/search/" + encodeURIComponent(keyword) + (usersTab ? "?type=user" : "?type=video");
     const first = offset === 0;
     const diag = [];
     const state = { blocked: "" };
+    const webid = await ensureWebid(cookies, context);
+    diag.push(`env webid=${webid ? "yes" : "no"} uifid=${cookieValue(cookies, "UIFID") ? "yes" : "no"} verifyFp=${cookieValue(cookies, "s_v_web_id") ? "yes" : "no"} ua=Chrome/${UA_VERSION}`);
     const noteNil = (data, nil) => {
       if (nil.type === "verify_check" || nil.item === "verify_check") state.blocked = "verify";
       else if (numeric(data.status_code) === 2483 || nil.type === "need_login") state.blocked = "login";
@@ -4187,18 +4247,29 @@
       list_type: "single",
       ...searchId ? { search_id: searchId } : {}
     };
+    const callGeneral = async () => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        state.blocked = "";
+        try {
+          const data = await apiGet("/aweme/v1/web/general/search/single/", generalParams, searchCookies, context, referer, attempt > 0 ? { freshFp: true } : void 0);
+          const nil = readSearchNil(data);
+          diag.push(`${attempt > 0 ? "[fresh-fp retry] " : ""}${searchDiagLine("/aweme/v1/web/general/search/single/", data, nil)}`);
+          noteNil(data, nil);
+          if (state.blocked !== "verify" || attempt === 1) return data;
+        } catch (e) {
+          diag.push(`/aweme/v1/web/general/search/single/ error=${String(e).slice(0, 200)}`);
+          return void 0;
+        }
+      }
+      return void 0;
+    };
     if (usersTab) {
       let sawAnything = false;
-      try {
-        const data = await apiGet("/aweme/v1/web/general/search/single/", generalParams, searchCookies, context, referer);
+      const generalData2 = await callGeneral();
+      if (generalData2) {
         sawAnything = true;
-        const nil = readSearchNil(data);
-        diag.push(searchDiagLine("/aweme/v1/web/general/search/single/", data, nil));
-        noteNil(data, nil);
-        const users = collectSearchUsers(data);
-        if (users.length) return { items: users, ...nextCursorOf(data) };
-      } catch (e) {
-        diag.push(`/aweme/v1/web/general/search/single/ error=${String(e).slice(0, 200)}`);
+        const users = collectSearchUsers(generalData2);
+        if (users.length) return { items: users, ...nextCursorOf(generalData2) };
       }
       if (state.blocked === "") {
         const params = {
@@ -4232,17 +4303,12 @@
       const head2 = state.blocked === "verify" ? SEARCH_VERIFY_HINT : state.blocked === "login" ? SEARCH_LOGIN_HINT : sawAnything ? "\u6296\u97F3\u7528\u6237\u641C\u7D22\u65E0\u7ED3\u679C" : "\u6296\u97F3\u7528\u6237\u641C\u7D22\u8BF7\u6C42\u5931\u8D25";
       return diagnosticPost(head2 + searchCookieSummary(cookies) + "\n" + diag.join("\n"));
     }
-    try {
-      const data = await apiGet("/aweme/v1/web/general/search/single/", generalParams, searchCookies, context, referer);
-      const nil = readSearchNil(data);
-      diag.push(searchDiagLine("/aweme/v1/web/general/search/single/", data, nil));
-      noteNil(data, nil);
-      const posts = collectSearchPosts(data);
+    const generalData = await callGeneral();
+    if (generalData) {
+      const posts = collectSearchPosts(generalData);
       if (posts.length) {
-        return { items: posts.map((post) => ({ type: "post", post })), ...nextCursorOf(data) };
+        return { items: posts.map((post) => ({ type: "post", post })), ...nextCursorOf(generalData) };
       }
-    } catch (e) {
-      diag.push(`/aweme/v1/web/general/search/single/ error=${String(e).slice(0, 200)}`);
     }
     if (state.blocked === "") {
       try {
@@ -4288,8 +4354,18 @@
           const rawCookies = request.cookies.cookies.filter((c) => c.value && (c.sourceUrl === probe || c.sourceUrl.startsWith(context.origin)));
           const cookies = rawCookies.map(({ name, value }) => ({ name, value }));
           if (!cookieValue(cookies, "sessionid") && !cookieValue(cookies, "sessionid_ss")) return { type: "pending" };
-          const profile = await profileSelf(cookies, context);
-          if (!profile) return { type: "pending" };
+          const pending = asObj(request.pendingPayload) || {};
+          let profile = asObj(pending.profile) ? pending.profile : void 0;
+          let waitSince = numeric(pending.waitSince) ?? 0;
+          if (!profile) {
+            profile = await profileSelf(cookies, context);
+            if (!profile) return { type: "pending" };
+            waitSince = Date.now();
+          }
+          const hasJsCookies = !!cookieValue(cookies, "s_v_web_id") && !!cookieValue(cookies, "UIFID");
+          if (!hasJsCookies && Date.now() - waitSince < LOGIN_COOKIE_WAIT_MS) {
+            return { type: "pending", pendingPayload: { waitSince, profile } };
+          }
           const cookieMap = /* @__PURE__ */ new Map();
           for (const c of cookies) cookieMap.set(c.name, c.value);
           await enrichLoginCookies(cookieMap);
