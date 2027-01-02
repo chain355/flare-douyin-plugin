@@ -15,9 +15,16 @@ const CAPABILITIES = {
 const STORE = "douyinFollowing";
 const CACHE_STORE = "douyinTimelineCache";
 const CACHE_PREFIX = "a:";
-// 单次刷新最多重拉的作者数，避免一次刷新把上百个作者全部请求一遍。
-const MAX_FETCH_PER_REFRESH = 40;
-const FETCH_CONCURRENCY = 8;
+// 单次刷新最多重拉的作者数 + 截止时间：Flare 对插件时间线调用有 30 秒硬超时，
+// 连续 3 次超时会把整个插件「暂停」（之后主页/评论全部报 Plugin is paused），所以必须把单次调用压在限额内。
+const MAX_FETCH_PER_REFRESH = 12;
+const FETCH_CONCURRENCY = 4;
+const REFRESH_DEADLINE_MS = 10_000;
+// 单个 HTTP 请求的超时：请求挂死时快速失败并回退缓存，而不是拖到 30 秒把整次调用拖超时（会被判 fatal 并累计暂停）。
+const REQUEST_TIMEOUT_MS = 7_000;
+let callStartedAt = 0;
+// 两次联网刷新之间的最小间隔，避免连续下拉刷新叠加出多次重请求。
+const REFRESH_MIN_INTERVAL_MS = 20_000;
 const PER_AUTHOR_COUNT = 6;
 
 type Cookie = { name: string; value: string };
@@ -100,7 +107,7 @@ async function apiGet(path: string, params: Record<string, string | number>, coo
       "User-Agent": UA, Referer: referer || ORIGIN + "/", Accept: "application/json, text/plain, */*", "Accept-Language": "zh-CN,zh;q=0.9",
       "x-tt-argus": "1", ...(uifid ? { uifid } : {}),
     },
-    timeoutMillis: 25000,
+    timeoutMillis: REQUEST_TIMEOUT_MS,
   });
   if (context) await updateCookies(res.headers, context);
   if (res.status < 200 || res.status >= 300) fail("Remote", "error.http", `抖音请求失败（HTTP ${res.status}）`);
@@ -160,7 +167,9 @@ async function fetchFollowing(cookies: Cookie[], secUid: string, userId: string)
   const users: FollowUser[] = [];
   const seen = new Set<string>();
   let offset = 0; let total = 0;
-  for (let page = 0; page < 50; page++) {
+  // 最多 30 页，并受整次调用预算约束（callStartedAt），避免把 30 秒调用预算吃光。
+  for (let page = 0; page < 30; page++) {
+    if (Date.now() - (callStartedAt || Date.now()) > REFRESH_DEADLINE_MS) break;
     const data = await apiGet("/aweme/v1/web/user/following/list/", {
       user_id: userId, sec_user_id: secUid, offset, min_time: 0, max_time: 0, count: 20, source_type: 4, gps_access: 0, address_book_access: 0, is_top: 1,
     }, cookies);
@@ -298,25 +307,21 @@ function mergeCachedPosts(users: FollowUser[], cache: Record<string, AuthorPostC
 }
 
 // 增量刷新：按每个作者上次抓取时间挑选最久未检查的对象，只重拉这些作者，其余直接复用缓存。
-// 冷启动（缓存为空）时全量扫描一次，保证首次进入就能看到完整关注时间线。
+// 每次调用只拉一小批并在截止时间内收手，绝不把上百个作者的请求堆进同一次调用（那会触发 30 秒超时→插件被暂停）。
 async function refreshPostPool(users: FollowUser[], cookies: Cookie[]): Promise<PostV1[]> {
   const cache = await readPostCache();
   const followed = new Set(users.map((u) => u.secUid));
   const gone = Object.keys(cache).filter((sec) => !followed.has(sec));
   for (const sec of gone) delete cache[sec];
 
-  const cold = Object.keys(cache).length === 0;
-  let picked: FollowUser[];
-  if (cold) {
-    picked = users;
-  } else {
-    // 不设固定冷却时间：每轮刷新都取「最久没检查过」的作者，连续刷新会一轮轮推进覆盖全部关注对象。
-    const ordered = users.slice().sort((a, b) => (cache[a.secUid]?.fetchedAt || 0) - (cache[b.secUid]?.fetchedAt || 0));
-    picked = ordered.slice(0, MAX_FETCH_PER_REFRESH);
-  }
+  // 每轮刷新都取「最久没检查过」的作者（从未检查过的 fetchedAt=0 排最前），连续刷新会一轮轮推进覆盖全部关注对象。
+  const ordered = users.slice().sort((a, b) => (cache[a.secUid]?.fetchedAt || 0) - (cache[b.secUid]?.fetchedAt || 0));
+  const picked = ordered.slice(0, MAX_FETCH_PER_REFRESH);
 
   const update: Record<string, AuthorPostCache> = {};
   for (let i = 0; i < picked.length; i += FETCH_CONCURRENCY) {
+    // 按整次调用的起始时间算预算：留足余量给 Flare 的 30 秒硬超时。
+    if (Date.now() - (callStartedAt || Date.now()) > REFRESH_DEADLINE_MS) break;
     const chunk = picked.slice(i, i + FETCH_CONCURRENCY);
     const results = await Promise.all(chunk.map(async (user) => {
       try { return { user, posts: await fetchAuthorPosts(user, cookies) }; }
@@ -331,6 +336,44 @@ async function refreshPostPool(users: FollowUser[], cookies: Cookie[]): Promise<
   }
   await writePostCache(update, gone);
   return mergeCachedPosts(users, cache);
+}
+
+// 联网刷新时间戳（用于节流，防止连续刷新叠加出多次重请求）。
+async function readRefreshMark(owner: string): Promise<number> {
+  if (!flare.storage?.open) return 0;
+  try {
+    const snap = await flare.storage.open(CACHE_STORE).read();
+    return numeric(asObj(snap.values?.["meta:" + owner])?.at) || 0;
+  } catch { return 0; }
+}
+async function writeRefreshMark(owner: string): Promise<void> {
+  if (!flare.storage?.open) return;
+  try {
+    await flare.storage.open(CACHE_STORE).write({ set: { ["meta:" + owner]: { at: Date.now() } as JsonValue } });
+  } catch { /* best effort */ }
+}
+
+function pageFromPool(all: PostV1[], page: PageRequestV1): PageV1<TimelineItemV1> {
+  let rest = all;
+  if (page.direction === "older") {
+    const cursor = String(page.cursor || "");
+    const m = /^ts:(-?\d+):(.+)$/.exec(cursor);
+    if (!m) return { items: [], endReached: true };
+    const ts = Number(m[1]); const id = m[2];
+    rest = all.filter((p) => {
+      const t = Date.parse(p.createdAt);
+      return t < ts || (t === ts && p.key.id < id);
+    });
+  }
+  const limit = Math.max(1, Math.min(page.limit || 30, 200));
+  const slice = rest.slice(0, limit);
+  const hasMore = rest.length > slice.length;
+  const last = slice[slice.length - 1];
+  return {
+    items: slice.map((post) => ({ type: "post", post } as TimelineItemV1)),
+    olderCursor: hasMore && last ? `ts:${Date.parse(last.createdAt)}:${last.key.id}` : undefined,
+    endReached: !hasMore,
+  };
 }
 
 // 抖音网页端真正的「关注流」接口：一次请求就按官方顺序返回所有关注作者的作品（含直播卡片），
@@ -362,18 +405,29 @@ async function fetchFollowFeedPage(cursor: string, cookies: Cookie[], context?: 
 let poolMemo: { owner: string; at: number; posts: PostV1[] } | undefined;
 
 async function timelinePage(page: PageRequestV1, context: PluginInvocationContextV1): Promise<PageV1<TimelineItemV1>> {
+  callStartedAt = Date.now();
   const owner = context.accountId || "local";
   const cookies = (await readSession(context)).cookies;
-  // 优先走官方关注流（刷新 + ff: 翻页游标）。
   const rawCursor = String(page.cursor || "");
+  let users = await readFollowing(owner);
+
+  // 优先走官方关注流（1 次请求拿整条关注流，最快也最不容易超时）；距上次联网刷新太近时直接用缓存。
   if (page.direction === "refresh") {
-    const ff = await fetchFollowFeedPage("", cookies, context);
-    if (ff) return ff;
+    const mark = await readRefreshMark(owner);
+    const throttled = Boolean(mark) && Date.now() - mark < REFRESH_MIN_INTERVAL_MS;
+    if (!throttled) {
+      const ff = await fetchFollowFeedPage("", cookies, context);
+      await writeRefreshMark(owner).catch(() => undefined);
+      if (ff) return ff;
+    } else {
+      const cached = mergeCachedPosts(users, await readPostCache());
+      if (cached.length) return pageFromPool(cached, page);
+    }
   } else if (rawCursor.startsWith("ff:")) {
     const ff = await fetchFollowFeedPage(rawCursor.slice(3), cookies, context);
     if (ff) return ff;
   }
-  let users = await readFollowing(owner);
+
   // 关注列表 6 小时以上未更新时重新拉取，避免漏掉新关注的创作者。
   const stale = await readFollowingUpdatedAt(owner);
   if (!users.length || !stale || Date.now() - stale > 6 * 3600 * 1000) {
@@ -394,38 +448,18 @@ async function timelinePage(page: PageRequestV1, context: PluginInvocationContex
   if (!users.length) return { items: [], endReached: true };
 
   let all: PostV1[];
-  if (page.direction === "older" && poolMemo && poolMemo.owner === owner) {
-    // 翻页只读内存里的同一份快照，不再重复联网/读存储。
-    all = poolMemo.posts;
-  } else if (page.direction === "older") {
-    all = mergeCachedPosts(users, await readPostCache());
-    if (!all.length) all = await refreshPostPool(users, cookies);
-    poolMemo = { owner, at: Date.now(), posts: all };
+  if (page.direction === "older") {
+    if (poolMemo && poolMemo.owner === owner) {
+      all = poolMemo.posts; // 翻页只读内存快照，不联网
+    } else {
+      all = mergeCachedPosts(users, await readPostCache());
+      poolMemo = { owner, at: Date.now(), posts: all };
+    }
   } else {
     all = await refreshPostPool(users, cookies);
     poolMemo = { owner, at: Date.now(), posts: all };
   }
-
-  let rest = all;
-  if (page.direction === "older") {
-    const cursor = String(page.cursor || "");
-    const m = /^ts:(-?\d+):(.+)$/.exec(cursor);
-    if (!m) return { items: [], endReached: true };
-    const ts = Number(m[1]); const id = m[2];
-    rest = all.filter((p) => {
-      const t = Date.parse(p.createdAt);
-      return t < ts || (t === ts && p.key.id < id);
-    });
-  }
-  const limit = Math.max(1, Math.min(page.limit || 30, 200));
-  const slice = rest.slice(0, limit);
-  const hasMore = rest.length > slice.length;
-  const last = slice[slice.length - 1];
-  return {
-    items: slice.map((post) => ({ type: "post", post } as TimelineItemV1)),
-    olderCursor: hasMore && last ? `ts:${Date.parse(last.createdAt)}:${last.key.id}` : undefined,
-    endReached: !hasMore,
-  };
+  return pageFromPool(all, page);
 }
 
 async function fetchOtherProfile(secUid: string, cookies: Cookie[], context?: PluginInvocationContextV1): Promise<ProfileV1 | undefined> {

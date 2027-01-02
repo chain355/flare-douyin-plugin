@@ -3381,8 +3381,12 @@
   var STORE = "douyinFollowing";
   var CACHE_STORE = "douyinTimelineCache";
   var CACHE_PREFIX = "a:";
-  var MAX_FETCH_PER_REFRESH = 40;
-  var FETCH_CONCURRENCY = 8;
+  var MAX_FETCH_PER_REFRESH = 12;
+  var FETCH_CONCURRENCY = 4;
+  var REFRESH_DEADLINE_MS = 1e4;
+  var REQUEST_TIMEOUT_MS = 7e3;
+  var callStartedAt = 0;
+  var REFRESH_MIN_INTERVAL_MS = 2e4;
   var PER_AUTHOR_COUNT = 6;
   function fail(code, key, message) {
     throw flare.error({ code, message: { key, value: message } });
@@ -3498,7 +3502,7 @@
         "x-tt-argus": "1",
         ...uifid ? { uifid } : {}
       },
-      timeoutMillis: 25e3
+      timeoutMillis: REQUEST_TIMEOUT_MS
     });
     if (context) await updateCookies(res.headers, context);
     if (res.status < 200 || res.status >= 300) fail("Remote", "error.http", `\u6296\u97F3\u8BF7\u6C42\u5931\u8D25\uFF08HTTP ${res.status}\uFF09`);
@@ -3574,7 +3578,8 @@
     const seen = /* @__PURE__ */ new Set();
     let offset = 0;
     let total = 0;
-    for (let page = 0; page < 50; page++) {
+    for (let page = 0; page < 30; page++) {
+      if (Date.now() - (callStartedAt || Date.now()) > REFRESH_DEADLINE_MS) break;
       const data = await apiGet("/aweme/v1/web/user/following/list/", {
         user_id: userId,
         sec_user_id: secUid,
@@ -3743,16 +3748,11 @@
     const followed = new Set(users.map((u) => u.secUid));
     const gone = Object.keys(cache).filter((sec) => !followed.has(sec));
     for (const sec of gone) delete cache[sec];
-    const cold = Object.keys(cache).length === 0;
-    let picked;
-    if (cold) {
-      picked = users;
-    } else {
-      const ordered = users.slice().sort((a, b) => (cache[a.secUid]?.fetchedAt || 0) - (cache[b.secUid]?.fetchedAt || 0));
-      picked = ordered.slice(0, MAX_FETCH_PER_REFRESH);
-    }
+    const ordered = users.slice().sort((a, b) => (cache[a.secUid]?.fetchedAt || 0) - (cache[b.secUid]?.fetchedAt || 0));
+    const picked = ordered.slice(0, MAX_FETCH_PER_REFRESH);
     const update = {};
     for (let i = 0; i < picked.length; i += FETCH_CONCURRENCY) {
+      if (Date.now() - (callStartedAt || Date.now()) > REFRESH_DEADLINE_MS) break;
       const chunk = picked.slice(i, i + FETCH_CONCURRENCY);
       const results = await Promise.all(chunk.map(async (user) => {
         try {
@@ -3770,6 +3770,45 @@
     }
     await writePostCache(update, gone);
     return mergeCachedPosts(users, cache);
+  }
+  async function readRefreshMark(owner) {
+    if (!flare.storage?.open) return 0;
+    try {
+      const snap = await flare.storage.open(CACHE_STORE).read();
+      return numeric(asObj(snap.values?.["meta:" + owner])?.at) || 0;
+    } catch {
+      return 0;
+    }
+  }
+  async function writeRefreshMark(owner) {
+    if (!flare.storage?.open) return;
+    try {
+      await flare.storage.open(CACHE_STORE).write({ set: { ["meta:" + owner]: { at: Date.now() } } });
+    } catch {
+    }
+  }
+  function pageFromPool(all, page) {
+    let rest = all;
+    if (page.direction === "older") {
+      const cursor = String(page.cursor || "");
+      const m = /^ts:(-?\d+):(.+)$/.exec(cursor);
+      if (!m) return { items: [], endReached: true };
+      const ts = Number(m[1]);
+      const id = m[2];
+      rest = all.filter((p) => {
+        const t = Date.parse(p.createdAt);
+        return t < ts || t === ts && p.key.id < id;
+      });
+    }
+    const limit = Math.max(1, Math.min(page.limit || 30, 200));
+    const slice = rest.slice(0, limit);
+    const hasMore = rest.length > slice.length;
+    const last = slice[slice.length - 1];
+    return {
+      items: slice.map((post) => ({ type: "post", post })),
+      olderCursor: hasMore && last ? `ts:${Date.parse(last.createdAt)}:${last.key.id}` : void 0,
+      endReached: !hasMore
+    };
   }
   async function fetchFollowFeedPage(cursor, cookies, context) {
     try {
@@ -3803,17 +3842,26 @@
   }
   var poolMemo;
   async function timelinePage(page, context) {
+    callStartedAt = Date.now();
     const owner = context.accountId || "local";
     const cookies = (await readSession(context)).cookies;
     const rawCursor = String(page.cursor || "");
+    let users = await readFollowing(owner);
     if (page.direction === "refresh") {
-      const ff = await fetchFollowFeedPage("", cookies, context);
-      if (ff) return ff;
+      const mark = await readRefreshMark(owner);
+      const throttled = Boolean(mark) && Date.now() - mark < REFRESH_MIN_INTERVAL_MS;
+      if (!throttled) {
+        const ff = await fetchFollowFeedPage("", cookies, context);
+        await writeRefreshMark(owner).catch(() => void 0);
+        if (ff) return ff;
+      } else {
+        const cached2 = mergeCachedPosts(users, await readPostCache());
+        if (cached2.length) return pageFromPool(cached2, page);
+      }
     } else if (rawCursor.startsWith("ff:")) {
       const ff = await fetchFollowFeedPage(rawCursor.slice(3), cookies, context);
       if (ff) return ff;
     }
-    let users = await readFollowing(owner);
     const stale = await readFollowingUpdatedAt(owner);
     if (!users.length || !stale || Date.now() - stale > 6 * 3600 * 1e3) {
       try {
@@ -3833,37 +3881,18 @@
     }
     if (!users.length) return { items: [], endReached: true };
     let all;
-    if (page.direction === "older" && poolMemo && poolMemo.owner === owner) {
-      all = poolMemo.posts;
-    } else if (page.direction === "older") {
-      all = mergeCachedPosts(users, await readPostCache());
-      if (!all.length) all = await refreshPostPool(users, cookies);
-      poolMemo = { owner, at: Date.now(), posts: all };
+    if (page.direction === "older") {
+      if (poolMemo && poolMemo.owner === owner) {
+        all = poolMemo.posts;
+      } else {
+        all = mergeCachedPosts(users, await readPostCache());
+        poolMemo = { owner, at: Date.now(), posts: all };
+      }
     } else {
       all = await refreshPostPool(users, cookies);
       poolMemo = { owner, at: Date.now(), posts: all };
     }
-    let rest = all;
-    if (page.direction === "older") {
-      const cursor = String(page.cursor || "");
-      const m = /^ts:(-?\d+):(.+)$/.exec(cursor);
-      if (!m) return { items: [], endReached: true };
-      const ts = Number(m[1]);
-      const id = m[2];
-      rest = all.filter((p) => {
-        const t = Date.parse(p.createdAt);
-        return t < ts || t === ts && p.key.id < id;
-      });
-    }
-    const limit = Math.max(1, Math.min(page.limit || 30, 200));
-    const slice = rest.slice(0, limit);
-    const hasMore = rest.length > slice.length;
-    const last = slice[slice.length - 1];
-    return {
-      items: slice.map((post) => ({ type: "post", post })),
-      olderCursor: hasMore && last ? `ts:${Date.parse(last.createdAt)}:${last.key.id}` : void 0,
-      endReached: !hasMore
-    };
+    return pageFromPool(all, page);
   }
   async function fetchOtherProfile(secUid, cookies, context) {
     try {
