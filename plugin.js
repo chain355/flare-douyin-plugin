@@ -3837,6 +3837,7 @@
     const cookies = (await readSession(context)).cookies;
     const keyword = str(request.query).trim();
     if (!keyword) return { items: [], endReached: true };
+    if (!cookies.length) fail("AuthenticationRequired", "error.sessionExpired", "\u6296\u97F3\u641C\u7D22\u9700\u8981\u767B\u5F55\u8D26\u53F7\uFF0C\u8BF7\u5728\u641C\u7D22\u9875\u5207\u6362\u5230\u5DF2\u767B\u5F55\u7684\u6296\u97F3\u8D26\u53F7\u6216\u91CD\u65B0\u767B\u5F55");
     const rawCursor = request.page.direction === "refresh" ? "" : str(request.page.cursor);
     const [offsetText, searchId] = rawCursor.split("|");
     const offset = Math.max(0, parseInt(offsetText || "0", 10) || 0);

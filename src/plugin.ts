@@ -400,6 +400,7 @@ async function searchPage(request: SearchPageRequestV1, context: PluginInvocatio
   const cookies = (await readSession(context)).cookies;
   const keyword = str(request.query).trim();
   if (!keyword) return { items: [], endReached: true };
+  if (!cookies.length) fail("AuthenticationRequired", "error.sessionExpired", "抖音搜索需要登录账号，请在搜索页切换到已登录的抖音账号或重新登录");
   const rawCursor = request.page.direction === "refresh" ? "" : str(request.page.cursor);
   const [offsetText, searchId] = rawCursor.split("|");
   const offset = Math.max(0, parseInt(offsetText || "0", 10) || 0);
