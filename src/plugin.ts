@@ -1,4 +1,5 @@
 import { signDouyinQuery } from "./abogus";
+import { fetchRealMsToken } from "./mstoken";
 
 const ORIGIN = "https://www.douyin.com";
 const HOST = "www.douyin.com";
@@ -76,7 +77,11 @@ function baseParams(): Record<string, string | number> {
 }
 async function apiGet(path: string, params: Record<string, string | number>, cookies: Cookie[], context?: PluginInvocationContextV1, referer?: string): Promise<Record<string, any>> {
   const p = { ...baseParams(), ...params };
-  const ms = cookieValue(cookies, "msToken");
+  let ms = cookieValue(cookies, "msToken");
+  if (path.includes("/search/")) {
+    const real = await fetchRealMsToken();
+    if (real) ms = real;
+  }
   if (ms) p.msToken = ms; else if (!p.msToken) p.msToken = fakeToken();
   const verifyFp = cookieValue(cookies, "s_v_web_id");
   if (verifyFp && !("verifyFp" in p)) { p.verifyFp = verifyFp; p.fp = verifyFp; }

@@ -3,7 +3,7 @@
   "schemaVersion": 1,
   "apiVersion": 2,
   "id": "dev.maxlec.douyin",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "defaultLocale": "zh-Hans",
   "name": {
     "key": "plugin.name",
@@ -14,7 +14,10 @@
     "fallback": "首次登录拉取关注列表，之后从本地关注列表刷新作品时间线"
   },
   "permissions": {
-    "mediaNetwork": true
+    "mediaNetwork": true,
+    "httpOrigins": [
+      "https://mssdk.bytedance.com"
+    ]
   },
   "platform": {
     "id": "douyin",
