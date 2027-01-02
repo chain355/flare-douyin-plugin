@@ -3569,7 +3569,7 @@
     const seen = /* @__PURE__ */ new Set();
     let offset = 0;
     let total = 0;
-    for (let page = 0; page < 10; page++) {
+    for (let page = 0; page < 50; page++) {
       const data = await apiGet("/aweme/v1/web/user/following/list/", {
         user_id: userId,
         sec_user_id: secUid,
@@ -3681,11 +3681,32 @@
   }
   async function fetchAuthorPosts(user, cookies) {
     try {
-      const data = await apiGet("/aweme/v1/web/aweme/post/", { sec_user_id: user.secUid, max_cursor: 0, count: 3, locate_query: "false" }, cookies);
+      const data = await apiGet("/aweme/v1/web/aweme/post/", { sec_user_id: user.secUid, max_cursor: 0, count: 6, locate_query: "false" }, cookies);
       return arr(data.aweme_list).map(mapPost).filter((p) => Boolean(p));
     } catch {
       return [];
     }
+  }
+  async function fetchAllAuthorPosts(users, cookies) {
+    const posts = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (let i = 0; i < users.length; i += 8) {
+      const chunk = users.slice(i, i + 8);
+      const results = await Promise.all(chunk.map((user) => fetchAuthorPosts(user, cookies).catch(() => [])));
+      for (const list of results) {
+        for (const post of list) {
+          if (seen.has(post.key.id)) continue;
+          seen.add(post.key.id);
+          posts.push(post);
+        }
+      }
+    }
+    posts.sort((a, b) => {
+      const diff = Date.parse(b.createdAt) - Date.parse(a.createdAt);
+      if (diff !== 0) return diff;
+      return a.key.id < b.key.id ? 1 : a.key.id > b.key.id ? -1 : 0;
+    });
+    return posts;
   }
   async function timelinePage(page, context) {
     const owner = context.accountId || "local";
@@ -3709,21 +3730,27 @@
       }
     }
     if (!users.length) return { items: [], endReached: true };
-    const span = 80;
-    const start = page.direction === "older" ? Math.max(0, parseInt(page.cursor || "0", 10) || 0) : 0;
-    const slice = users.slice(start, start + span);
-    const posts = [];
-    for (let i = 0; i < slice.length; i += 8) {
-      const chunk = slice.slice(i, i + 8);
-      const results = await Promise.all(chunk.map((user) => fetchAuthorPosts(user, cookies).catch(() => [])));
-      for (const r of results) posts.push(...r);
+    const all = await fetchAllAuthorPosts(users, cookies);
+    let rest = all;
+    if (page.direction === "older") {
+      const cursor = String(page.cursor || "");
+      const m = /^ts:(-?\d+):(.+)$/.exec(cursor);
+      if (!m) return { items: [], endReached: true };
+      const ts = Number(m[1]);
+      const id = m[2];
+      rest = all.filter((p) => {
+        const t = Date.parse(p.createdAt);
+        return t < ts || t === ts && p.key.id < id;
+      });
     }
-    posts.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
-    const next = start + slice.length;
+    const limit = Math.max(1, Math.min(page.limit || 30, 200));
+    const slice = rest.slice(0, limit);
+    const hasMore = rest.length > slice.length;
+    const last = slice[slice.length - 1];
     return {
-      items: posts.map((post) => ({ type: "post", post })),
-      olderCursor: next < users.length ? String(next) : void 0,
-      endReached: next >= users.length
+      items: slice.map((post) => ({ type: "post", post })),
+      olderCursor: hasMore && last ? `ts:${Date.parse(last.createdAt)}:${last.key.id}` : void 0,
+      endReached: !hasMore
     };
   }
   async function fetchOtherProfile(secUid, cookies, context) {

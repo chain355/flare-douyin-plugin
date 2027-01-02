@@ -154,7 +154,7 @@ async function fetchFollowing(cookies: Cookie[], secUid: string, userId: string)
   const users: FollowUser[] = [];
   const seen = new Set<string>();
   let offset = 0; let total = 0;
-  for (let page = 0; page < 10; page++) {
+  for (let page = 0; page < 50; page++) {
     const data = await apiGet("/aweme/v1/web/user/following/list/", {
       user_id: userId, sec_user_id: secUid, offset, min_time: 0, max_time: 0, count: 20, source_type: 4, gps_access: 0, address_book_access: 0, is_top: 1,
     }, cookies);
@@ -237,9 +237,32 @@ function diagnosticPost(message: string): PageV1<TimelineItemV1 | ProfileV1> {
 }
 async function fetchAuthorPosts(user: FollowUser, cookies: Cookie[]): Promise<PostV1[]> {
   try {
-    const data = await apiGet("/aweme/v1/web/aweme/post/", { sec_user_id: user.secUid, max_cursor: 0, count: 3, locate_query: "false" }, cookies);
+    const data = await apiGet("/aweme/v1/web/aweme/post/", { sec_user_id: user.secUid, max_cursor: 0, count: 6, locate_query: "false" }, cookies);
     return arr(data.aweme_list).map(mapPost).filter((p): p is PostV1 => Boolean(p));
   } catch { return []; }
+}
+
+async function fetchAllAuthorPosts(users: FollowUser[], cookies: Cookie[]): Promise<PostV1[]> {
+  const posts: PostV1[] = [];
+  const seen = new Set<string>();
+  // 并发 8 路扫描全部关注对象，保证关注数超过一屏时也不会漏刷任何作者的新作品。
+  for (let i = 0; i < users.length; i += 8) {
+    const chunk = users.slice(i, i + 8);
+    const results = await Promise.all(chunk.map((user) => fetchAuthorPosts(user, cookies).catch(() => [] as PostV1[])));
+    for (const list of results) {
+      for (const post of list) {
+        if (seen.has(post.key.id)) continue;
+        seen.add(post.key.id);
+        posts.push(post);
+      }
+    }
+  }
+  posts.sort((a, b) => {
+    const diff = Date.parse(b.createdAt) - Date.parse(a.createdAt);
+    if (diff !== 0) return diff;
+    return a.key.id < b.key.id ? 1 : a.key.id > b.key.id ? -1 : 0;
+  });
+  return posts;
 }
 
 async function timelinePage(page: PageRequestV1, context: PluginInvocationContextV1): Promise<PageV1<TimelineItemV1>> {
@@ -264,22 +287,27 @@ async function timelinePage(page: PageRequestV1, context: PluginInvocationContex
     } catch { /* keep cached list */ }
   }
   if (!users.length) return { items: [], endReached: true };
-  // 刷新时采样更多关注对象（而非只有前 8 个），每个作者取最近 3 条，避免大量新作品被漏刷。
-  const span = 80;
-  const start = page.direction === "older" ? Math.max(0, parseInt(page.cursor || "0", 10) || 0) : 0;
-  const slice = users.slice(start, start + span);
-  const posts: PostV1[] = [];
-  for (let i = 0; i < slice.length; i += 8) {
-    const chunk = slice.slice(i, i + 8);
-    const results = await Promise.all(chunk.map((user) => fetchAuthorPosts(user, cookies).catch(() => [] as PostV1[])));
-    for (const r of results) posts.push(...r);
+  // 刷新时扫描全部关注对象再按时间排序，翻页用「时间+作品ID」游标做无状态分页。
+  const all = await fetchAllAuthorPosts(users, cookies);
+  let rest = all;
+  if (page.direction === "older") {
+    const cursor = String(page.cursor || "");
+    const m = /^ts:(-?\d+):(.+)$/.exec(cursor);
+    if (!m) return { items: [], endReached: true };
+    const ts = Number(m[1]); const id = m[2];
+    rest = all.filter((p) => {
+      const t = Date.parse(p.createdAt);
+      return t < ts || (t === ts && p.key.id < id);
+    });
   }
-  posts.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
-  const next = start + slice.length;
+  const limit = Math.max(1, Math.min(page.limit || 30, 200));
+  const slice = rest.slice(0, limit);
+  const hasMore = rest.length > slice.length;
+  const last = slice[slice.length - 1];
   return {
-    items: posts.map((post) => ({ type: "post", post } as TimelineItemV1)),
-    olderCursor: next < users.length ? String(next) : undefined,
-    endReached: next >= users.length,
+    items: slice.map((post) => ({ type: "post", post } as TimelineItemV1)),
+    olderCursor: hasMore && last ? `ts:${Date.parse(last.createdAt)}:${last.key.id}` : undefined,
+    endReached: !hasMore,
   };
 }
 
