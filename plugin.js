@@ -3778,71 +3778,127 @@
     }
     return { type: "updatedRelation", relation: { profileKey: key, following: request.action === "Follow" } };
   }
+  function collectSearchPosts(data) {
+    const root = asObj(data) || {};
+    const layers = [root];
+    for (const extra of [asObj(root.data), asObj(asObj(root.data)?.data)]) if (extra) layers.push(extra);
+    const raw = [];
+    for (const layer of layers) {
+      for (const list of [layer.data, layer.aweme_list, layer.items]) {
+        if (!Array.isArray(list)) continue;
+        for (const item of list) {
+          const obj = asObj(item) || {};
+          const aweme = asObj(obj.aweme_info) || asObj(obj.aweme) || (str(obj.aweme_id) ? obj : void 0);
+          if (aweme) raw.push(aweme);
+        }
+      }
+    }
+    const seen = /* @__PURE__ */ new Set();
+    const posts = [];
+    for (const item of raw) {
+      const post = mapPost(item);
+      if (!post || seen.has(post.key.id)) continue;
+      seen.add(post.key.id);
+      posts.push(post);
+    }
+    return posts;
+  }
+  function collectSearchUsers(data) {
+    const root = asObj(data) || {};
+    const raw = [];
+    const take = (list) => {
+      for (const item of arr(list)) {
+        const o = asObj(item) || {};
+        const u = asObj(o.user_info) || asObj(o.user) || (str(o.uid) || str(o.sec_uid) ? o : void 0);
+        if (u) raw.push(u);
+      }
+    };
+    take(root.user_list);
+    for (const layer of [asObj(root.data), asObj(asObj(root.data)?.data)]) {
+      if (!layer) continue;
+      take(layer.user_list);
+      take(layer.data);
+      take(layer.items);
+    }
+    const seen = /* @__PURE__ */ new Set();
+    const users = [];
+    for (const u of raw) {
+      const mapped = mapProfile(u, true);
+      if (!mapped.key.id || seen.has(mapped.key.id)) continue;
+      seen.add(mapped.key.id);
+      users.push(mapped);
+    }
+    return users;
+  }
+  function searchWebId(cookies) {
+    return cookieValue(cookies, "webid") || cookieValue(cookies, "web_id") || cookieValue(cookies, "s_v_web_id") || "";
+  }
   async function searchPage(request, context) {
     const cookies = (await readSession(context)).cookies;
     const keyword = str(request.query).trim();
     if (!keyword) return { items: [], endReached: true };
     const offset = request.page.direction === "refresh" ? 0 : Math.max(0, parseInt(str(request.page.cursor) || "0", 10) || 0);
+    const webid = searchWebId(cookies);
+    const common = {
+      keyword,
+      search_source: "normal_search",
+      query_correct_type: 1,
+      is_filter_search: 0,
+      sort_type: 0,
+      publish_time: 0,
+      from_group_id: "",
+      enable_history: 1,
+      need_filter_settings: 1,
+      version_code: 190600,
+      version_name: "19.6.0",
+      ...webid ? { webid } : {}
+    };
     if (request.tabId === "users") {
-      try {
-        const data = await apiGet("/aweme/v1/web/discover/search/", {
-          search_channel: "aweme_user_web",
-          keyword,
-          search_source: "normal_search",
-          query_correct_type: 1,
-          is_filter_search: 0,
-          offset,
-          count: 18
-        }, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=user`);
-        const rawUsers = arr(data.user_list).map((item) => asObj(item)?.user_info || asObj(item)?.user || asObj(item)).filter(Boolean);
-        const seen = /* @__PURE__ */ new Set();
-        const items = [];
-        for (const u of rawUsers) {
-          const mapped = mapProfile(u, true);
-          if (!mapped.key.id || seen.has(mapped.key.id)) continue;
-          seen.add(mapped.key.id);
-          items.push(mapped);
+      const attempts2 = [
+        { path: "/aweme/v1/web/discover/search/", params: { ...common, search_channel: "aweme_user_web", type: 1, offset, count: 18 } },
+        { path: "/aweme/v1/web/general/search/single/", params: { ...common, search_channel: "aweme_user_web", offset, count: 18 } }
+      ];
+      let lastError2;
+      for (const attempt of attempts2) {
+        try {
+          const data = await apiGet(attempt.path, attempt.params, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=user`);
+          const users = collectSearchUsers(data);
+          if (users.length) {
+            const hasMore = data.has_more === 1 && users.length > 0;
+            return { items: users, olderCursor: hasMore ? String(offset + users.length) : void 0, endReached: !hasMore };
+          }
+        } catch (e) {
+          lastError2 = e;
         }
-        const hasMore = data.has_more === 1 && rawUsers.length > 0;
-        return { items, olderCursor: hasMore ? String(offset + rawUsers.length) : void 0, endReached: !hasMore };
-      } catch {
-        return { items: [], endReached: true };
       }
-    }
-    try {
-      const data = await apiGet("/aweme/v1/web/search/item/", {
-        search_channel: "aweme_video_web",
-        sort_type: 0,
-        publish_time: 0,
-        keyword,
-        search_source: "normal_search",
-        query_correct_type: 1,
-        is_filter_search: 0,
-        offset,
-        count: 20
-      }, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=video`);
-      const source = arr(data.data).length ? arr(data.data) : arr(data.aweme_list);
-      const rawItems = source.map((item) => {
-        const obj = asObj(item);
-        return asObj(obj?.aweme_info) || (obj && str(obj.aweme_id) ? obj : void 0);
-      }).filter(Boolean);
-      const seen = /* @__PURE__ */ new Set();
-      const posts = [];
-      for (const raw of rawItems) {
-        const post = mapPost(raw);
-        if (!post || seen.has(post.key.id)) continue;
-        seen.add(post.key.id);
-        posts.push(post);
-      }
-      const hasMore = data.has_more === 1 && rawItems.length > 0;
-      return {
-        items: posts.map((post) => ({ type: "post", post })),
-        olderCursor: hasMore ? String(offset + rawItems.length) : void 0,
-        endReached: !hasMore
-      };
-    } catch {
+      if (lastError2) throw lastError2;
       return { items: [], endReached: true };
     }
+    const attempts = [
+      { path: "/aweme/v1/web/search/item/", params: { ...common, search_channel: "aweme_video_web", offset, count: 20 } },
+      { path: "/aweme/v1/web/search/item/", params: { ...common, search_channel: "aweme_general", offset, count: 20 } },
+      { path: "/aweme/v1/web/general/search/single/", params: { ...common, search_channel: "aweme_general", offset, count: 20 } },
+      { path: "/aweme/v1/web/general/search/single/", params: { ...common, search_channel: "aweme_video_web", offset, count: 20 } }
+    ];
+    let lastError;
+    for (const attempt of attempts) {
+      try {
+        const data = await apiGet(attempt.path, attempt.params, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=video`);
+        const posts = collectSearchPosts(data);
+        if (posts.length) {
+          const hasMore = data.has_more === 1 && posts.length > 0;
+          return {
+            items: posts.map((post) => ({ type: "post", post })),
+            olderCursor: hasMore ? String(offset + posts.length) : void 0,
+            endReached: !hasMore
+          };
+        }
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    if (lastError) throw lastError;
+    return { items: [], endReached: true };
   }
   defineFlareSocialPlugin({
     login: {
