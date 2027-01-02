@@ -3610,38 +3610,6 @@
     for (let i = 0; i < 128; i++) out += chars[Math.floor(Math.random() * chars.length)];
     return out;
   }
-  function mergeSetCookies(cookieMap, headers) {
-    for (const [k, vals] of Object.entries(headers || {})) {
-      if (k.toLowerCase() !== "set-cookie") continue;
-      const lines = Array.isArray(vals) ? vals : [vals];
-      for (const line of lines) {
-        const m = /^([^=;\s]+)=([^;]*)/.exec(String(line));
-        if (m && m[1] && m[2]) cookieMap.set(m[1], m[2]);
-      }
-    }
-  }
-  async function enrichLoginCookies(cookieMap) {
-    if (!cookieMap.get("ttwid")) {
-      try {
-        const res = await flare.http.request({
-          method: "GET",
-          url: ORIGIN + "/",
-          cookies: [...cookieMap.entries()].map(([name, value]) => ({ name, value })),
-          headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "zh-CN,zh;q=0.9" },
-          timeoutMillis: 4e3
-        });
-        mergeSetCookies(cookieMap, res?.headers);
-      } catch {
-      }
-    }
-    if (!cookieMap.get("msToken")) {
-      try {
-        const ms = await fetchRealMsToken(4e3);
-        if (ms) cookieMap.set("msToken", ms);
-      } catch {
-      }
-    }
-  }
   async function profileSelf(cookies, context) {
     const data = await apiGet("/aweme/v1/web/user/profile/self/", {}, cookies, context);
     const user = asObj(data.user);
@@ -3672,6 +3640,7 @@
     const seen = /* @__PURE__ */ new Set();
     let offset = 0;
     let total = 0;
+    let complete = false;
     const budgetEnd = deadlineAt ?? (callStartedAt ? callStartedAt + REFRESH_DEADLINE_MS : Date.now() + REFRESH_DEADLINE_MS);
     for (let page = 0; page < 30; page++) {
       if (Date.now() > budgetEnd) break;
@@ -3698,11 +3667,17 @@
         users.push({ id, secUid: sec, name: str(u.nickname || id), avatar: firstUrl(u.avatar_thumb) || firstUrl(u.avatar_larger) });
       }
       total = numeric(data.total) ?? total;
-      if (!list.length || data.has_more !== void 0 && data.has_more !== 1) break;
+      if (!list.length || data.has_more !== void 0 && data.has_more !== 1) {
+        complete = true;
+        break;
+      }
       offset = numeric(data.offset ?? data.min_time) ?? offset + list.length;
-      if (total && users.length >= total) break;
+      if (total && users.length >= total) {
+        complete = true;
+        break;
+      }
     }
-    return users;
+    return { users, complete };
   }
   async function saveFollowing(owner, users, updatedAt) {
     if (!flare.storage?.open) return;
@@ -3965,9 +3940,9 @@
           const secUid = String((profile.url || "").split("/user/")[1] || "");
           if (secUid) {
             const fresh = await fetchFollowing(cookies, secUid, profile.key.id);
-            if (fresh.length) {
-              users = fresh;
-              await saveFollowing(owner, users, Date.now()).catch(() => void 0);
+            if (fresh.users.length) {
+              users = fresh.users;
+              await saveFollowing(owner, users, fresh.complete ? Date.now() : 0).catch(() => void 0);
             }
           }
         }
@@ -4360,12 +4335,12 @@
           return { type: "webCookie", startUrl: ORIGIN + "/" };
         },
         async check(request, context) {
+          const pending = asObj(request.pendingPayload) || {};
           try {
             const probe = context.origin + "/";
             const rawCookies = request.cookies.cookies.filter((c) => c.value && (c.sourceUrl === probe || c.sourceUrl.startsWith(context.origin)));
             const cookies = rawCookies.map(({ name, value }) => ({ name, value }));
             if (!cookieValue(cookies, "sessionid") && !cookieValue(cookies, "sessionid_ss")) return { type: "pending" };
-            const pending = asObj(request.pendingPayload) || {};
             let profile = asObj(pending.profile) ? pending.profile : void 0;
             let waitSince = numeric(pending.waitSince) ?? 0;
             if (!profile) {
@@ -4377,32 +4352,21 @@
             if (!hasJsCookies && Date.now() - waitSince < LOGIN_COOKIE_WAIT_MS) {
               return { type: "pending", pendingPayload: { waitSince, profile } };
             }
-            const cookieMap = /* @__PURE__ */ new Map();
-            for (const c of cookies) cookieMap.set(c.name, c.value);
-            try {
-              await enrichLoginCookies(cookieMap);
-            } catch {
-            }
-            try {
-              const secUid = String((profile.url || "").split("/user/")[1] || "");
-              if (secUid) {
-                const following = await fetchFollowing([...cookieMap.entries()].map(([name, value]) => ({ name, value })), secUid, profile.key.id, Date.now() + 8e3);
-                if (following.length) await saveFollowing(profile.key.id, following, Date.now()).catch(() => void 0);
-              }
-            } catch {
-            }
             return {
               type: "success",
               value: {
                 accountId: profile.key.id,
                 origin: context.origin,
-                credential: { cookies: [...cookieMap.entries()].map(([name, value]) => ({ name, value })) },
+                credential: { cookies: cookies.map(({ name, value }) => ({ name, value })) },
                 profile,
                 capabilities: CAPABILITIES
               }
             };
-          } catch {
-            return { type: "pending" };
+          } catch (e) {
+            const fails = (numeric(pending.fails) || 0) + 1;
+            const message = str(e?.message || e).slice(0, 160) || "\u672A\u77E5\u9519\u8BEF";
+            if (fails >= 3) fail("Remote", "error.login", `\u6296\u97F3\u767B\u5F55\u68C0\u67E5\u5931\u8D25\uFF08\u7B2C${fails}\u6B21\uFF09\uFF1A${message}`);
+            return { type: "pending", pendingPayload: { ...pending, fails, lastErr: message } };
           }
         }
       }
