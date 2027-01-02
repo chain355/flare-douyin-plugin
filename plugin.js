@@ -3326,11 +3326,12 @@
       body
     };
   }
-  function signDouyinQuery(baseEndpoint, params, userAgent, fingerprint) {
+  function signDouyinQuery(baseEndpoint, params, userAgent, fingerprint, trailing = "") {
     const paramStr = Object.entries(params).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`).join("&");
     const result = getABogus(paramStr, "", { userAgent, fingerprint: fingerprint || FIXED_FP });
     const separator = baseEndpoint.includes("?") ? "&" : "?";
-    return { url: `${baseEndpoint}${separator}${result.params}`, abogus: result.abogus };
+    const tail = trailing ? `&${trailing}` : "";
+    return { url: `${baseEndpoint}${separator}${result.params}${tail}`, abogus: result.abogus };
   }
 
   // src/mstoken.ts
@@ -3476,20 +3477,16 @@
   async function apiGet(path, params, cookies, context, referer) {
     const p = { ...baseParams(), ...params };
     let ms = cookieValue(cookies, "msToken");
-    if (path.includes("/search/")) {
-      const real = await fetchRealMsToken();
-      if (real) ms = real;
-    }
+    if (!ms && path.includes("/search/")) ms = await fetchRealMsToken();
     if (ms) p.msToken = ms;
     else if (!p.msToken) p.msToken = fakeToken();
-    const verifyFp = cookieValue(cookies, "s_v_web_id");
-    if (verifyFp && !("verifyFp" in p)) {
-      p.verifyFp = verifyFp;
-      p.fp = verifyFp;
-    }
+    const verifyFp = str(p.verifyFp) || cookieValue(cookies, "s_v_web_id");
+    delete p.verifyFp;
+    delete p.fp;
     const uifid = cookieValue(cookies, "UIFID") || cookieValue(cookies, "UIFID_TEMP");
     if (uifid) p.uifid = uifid;
-    const { url } = signDouyinQuery(ORIGIN + path, p, UA, FP);
+    const trailing = verifyFp ? `verifyFp=${encodeURIComponent(verifyFp)}&fp=${encodeURIComponent(verifyFp)}` : "";
+    const { url } = signDouyinQuery(ORIGIN + path, p, UA, FP, trailing);
     const res = await flare.http.request({
       method: "GET",
       url,
@@ -3513,6 +3510,35 @@
       fail("InvalidResponse", "error.json", "\u6296\u97F3\u54CD\u5E94\u4E0D\u662F\u6709\u6548 JSON");
     }
     return {};
+  }
+  var FP_STORE = "douyinDevice";
+  function makeVerifyFp() {
+    const alnum = "abcdefghijklmnopqrstuvwxyz0123456789";
+    const rnd = (n) => {
+      let out = "";
+      for (let i = 0; i < n; i++) out += alnum[Math.floor(Math.random() * alnum.length)];
+      return out;
+    };
+    return `verify_${Date.now().toString(36)}_${rnd(8)}_${rnd(4)}_${rnd(4)}_${rnd(4)}_${rnd(12)}`;
+  }
+  async function ensureVerifyFp(cookies, context) {
+    const existing = cookieValue(cookies, "s_v_web_id") || cookieValue(cookies, "verifyFp");
+    if (existing && existing.startsWith("verify_")) return existing;
+    const owner = context.accountId || "local";
+    try {
+      if (flare.storage?.open) {
+        const snap = await flare.storage.open(FP_STORE).read();
+        const saved = str(asObj(asObj(snap.values)?.[owner])?.fp);
+        if (saved) return saved;
+      }
+    } catch {
+    }
+    const fp = makeVerifyFp();
+    try {
+      if (flare.storage?.open) await flare.storage.open(FP_STORE).write({ set: { [owner]: { fp } } });
+    } catch {
+    }
+    return fp;
   }
   function fakeToken() {
     const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -4043,14 +4069,25 @@
     const layers = [root];
     for (const extra of [asObj(root.data), asObj(asObj(root.data)?.data)]) if (extra) layers.push(extra);
     const raw = [];
+    const pushEntry = (item) => {
+      const obj = asObj(item);
+      if (!obj) return;
+      const direct = asObj(obj.aweme_info) || asObj(obj.aweme) || (str(obj.aweme_id) ? obj : void 0);
+      if (direct) raw.push(direct);
+      for (const a of arr(obj.aweme_list)) if (asObj(a)) raw.push(a);
+      const mix = asObj(obj.aweme_mix_info);
+      if (mix) {
+        for (const a of arr(mix.mix_items)) if (asObj(a)) raw.push(a);
+      }
+      for (const sub of arr(obj.sub_card_list)) {
+        const aweme = asObj(asObj(asObj(sub)?.card_info)?.aweme_info);
+        if (aweme) raw.push(aweme);
+      }
+    };
     for (const layer of layers) {
       for (const list of [layer.data, layer.aweme_list, layer.items]) {
         if (!Array.isArray(list)) continue;
-        for (const item of list) {
-          const obj = asObj(item) || {};
-          const aweme = asObj(obj.aweme_info) || asObj(obj.aweme) || (str(obj.aweme_id) ? obj : void 0);
-          if (aweme) raw.push(aweme);
-        }
+        for (const item of list) pushEntry(item);
       }
     }
     const seen = /* @__PURE__ */ new Set();
@@ -4066,19 +4103,25 @@
   function collectSearchUsers(data) {
     const root = asObj(data) || {};
     const raw = [];
-    const take = (list) => {
-      for (const item of arr(list)) {
-        const o = asObj(item) || {};
-        const u = asObj(o.user_info) || asObj(o.user) || (str(o.uid) || str(o.sec_uid) ? o : void 0);
-        if (u) raw.push(u);
-      }
+    const take = (item) => {
+      const o = asObj(item);
+      if (!o) return;
+      const u = asObj(o.user_info) || asObj(o.user) || (str(o.uid) || str(o.sec_uid) ? o : void 0);
+      if (u) raw.push(u);
+      for (const sub of arr(o.user_list)) take(sub);
     };
-    take(root.user_list);
+    take(root);
     for (const layer of [asObj(root.data), asObj(asObj(root.data)?.data)]) {
-      if (!layer) continue;
-      take(layer.user_list);
-      take(layer.data);
-      take(layer.items);
+      if (layer) {
+        take(layer);
+        for (const list of [layer.user_list, layer.data, layer.items]) for (const it of arr(list)) take(it);
+      }
+    }
+    for (const it of arr(root.data)) {
+      const o = asObj(it) || {};
+      for (const sub of arr(o.user_list)) take(sub);
+      for (const sub of arr(o.sub_card_list)) take(sub);
+      if (o.user_info) take(o);
     }
     const seen = /* @__PURE__ */ new Set();
     const users = [];
@@ -4090,8 +4133,18 @@
     }
     return users;
   }
-  function searchWebId(cookies) {
-    return cookieValue(cookies, "webid") || cookieValue(cookies, "web_id") || cookieValue(cookies, "s_v_web_id") || "";
+  function readSearchNil(data) {
+    const nil = asObj(asObj(data?.search_nil_info)) || {};
+    return { type: str(nil.search_nil_type), item: str(nil.search_nil_item) };
+  }
+  function searchDiagLine(path, data, nil) {
+    const extra = asObj(data.extra) || {};
+    return `${path} code=${str(data.status_code)} msg=${str(data.status_msg || data.message)} nil=${nil.type || "-"}/${nil.item || "-"} cursor=${str(data.cursor)} has_more=${str(data.has_more)} logid=${str(extra.logid) || "-"} aweme_list=${arr(data.aweme_list).length} data=${arr(data.data).length} user_list=${arr(data.user_list).length} keys=${Object.keys(data).join(",")} extra=${JSON.stringify(extra).slice(0, 160)}`;
+  }
+  var SEARCH_VERIFY_HINT = "\u6296\u97F3\u641C\u7D22\u88AB\u98CE\u63A7\u9A8C\u8BC1\u62E6\u622A\uFF08verify_check\uFF09\uFF1A\u63A5\u53E3\u8FD4\u56DE 200 \u4F46\u7ED3\u679C\u88AB\u6E05\u7A7A\u3002\u8BF7\u7528\u767B\u5F55\u8BE5\u8D26\u53F7\u7684\u6D4F\u89C8\u5668\uFF08\u6216\u624B\u673A\u6296\u97F3/\u7F51\u9875\u7248 www.douyin.com\uFF09\u641C\u7D22\u4E00\u6B21\u5E76\u5B8C\u6210\u5F39\u51FA\u7684\u9A8C\u8BC1\uFF0C\u7B49\u51E0\u5206\u949F\u540E\u518D\u56DE\u6765\u91CD\u8BD5\uFF0C\u671F\u95F4\u4E0D\u8981\u8FDE\u7EED\u641C\u7D22\u3002";
+  var SEARCH_LOGIN_HINT = "\u6296\u97F3\u641C\u7D22\u4E0D\u8BA4\u53EF\u5F53\u524D\u767B\u5F55\u6001\uFF08need_login / 2483\uFF09\uFF1A\u8BF7\u91CD\u65B0\u767B\u5F55\u8BE5\u6296\u97F3\u8D26\u53F7\u540E\u518D\u641C\u7D22\u3002";
+  function searchCookieSummary(cookies) {
+    return `Cookie\u6570=${cookies.length}\uFF0C\u542BmsToken=${cookieValue(cookies, "msToken").length}\uFF0C\u542Bs_v_web_id=${cookieValue(cookies, "s_v_web_id") ? "\u662F" : "\u5426"}\uFF0Cnames=${cookies.map((c) => c.name).join(",")}\u3002`;
   }
   async function searchPage(request, context) {
     const cookies = (await readSession(context)).cookies;
@@ -4099,101 +4152,130 @@
     if (!keyword) return { items: [], endReached: true };
     if (!cookies.length) return diagnosticPost("\u6296\u97F3\u641C\u7D22\u672A\u8BFB\u53D6\u5230\u767B\u5F55 Cookie\uFF0C\u8BF7\u5728\u641C\u7D22\u9875\u9009\u62E9\u5DF2\u767B\u5F55\u7684\u6296\u97F3\u8D26\u53F7\u3002");
     const rawCursor = request.page.direction === "refresh" ? "" : str(request.page.cursor);
-    const [offsetText, searchId] = rawCursor.split("|");
-    const offset = Math.max(0, parseInt(offsetText || "0", 10) || 0);
-    const webid = searchWebId(cookies);
-    const pcTop = '{"enable_ai_search_top_1":1}';
-    const videoBase = {
-      search_channel: "aweme_video_web",
-      enable_history: 1,
-      keyword,
-      search_source: "switch_tab",
-      query_correct_type: 1,
-      is_filter_search: 0,
-      from_group_id: "",
-      disable_rs: 0,
-      offset,
-      count: 20,
-      need_filter_settings: 0,
-      list_type: "single",
-      version_code: "170400",
-      version_name: "17.4.0",
-      pc_search_top_1_params: pcTop,
-      ...webid ? { webid } : {},
-      ...searchId ? { search_id: searchId } : {}
-    };
-    const generalBase = {
-      ...videoBase,
-      search_channel: "aweme_general",
-      version_code: "190600",
-      version_name: "19.6.0"
-    };
-    const userBase = {
-      search_channel: "aweme_user_web",
-      keyword,
-      search_source: "switch_tab",
-      query_correct_type: 1,
-      is_filter_search: 0,
-      from_group_id: "",
-      disable_rs: 0,
-      offset,
-      count: 20,
-      need_filter_settings: 0,
-      list_type: "single",
-      version_code: "170400",
-      version_name: "17.4.0",
-      pc_search_top_1_params: pcTop,
-      ...webid ? { webid } : {},
-      ...searchId ? { search_id: searchId } : {}
-    };
+    const [cursorText, searchIdRaw] = rawCursor.split("|");
+    const offset = Math.max(0, parseInt(cursorText || "0", 10) || 0);
+    const searchId = str(searchIdRaw);
+    const fp = await ensureVerifyFp(cookies, context);
+    const searchCookies = cookieValue(cookies, "s_v_web_id") ? cookies : [...cookies, { name: "s_v_web_id", value: fp }];
+    const usersTab = request.tabId === "users";
+    const referer = ORIGIN + "/search/" + encodeURIComponent(keyword) + (usersTab ? "?type=user" : "?type=video");
+    const first = offset === 0;
     const diag = [];
-    if (request.tabId === "users") {
-      const attempts2 = [
-        { path: "/aweme/v1/web/discover/search/", params: { ...userBase } },
-        { path: "/aweme/v1/web/general/search/single/", params: { ...userBase } }
-      ];
-      for (const attempt of attempts2) {
+    const state = { blocked: "" };
+    const noteNil = (data, nil) => {
+      if (nil.type === "verify_check" || nil.item === "verify_check") state.blocked = "verify";
+      else if (numeric(data.status_code) === 2483 || nil.type === "need_login") state.blocked = "login";
+    };
+    const nextCursorOf = (data) => {
+      const nextRaw = numeric(data.cursor);
+      const next = nextRaw !== void 0 && nextRaw > offset ? nextRaw : offset + 15;
+      const more = (data.has_more === 1 || data.has_more === true) && next > offset;
+      const sid = str(asObj(data.extra)?.logid) || searchId || str(asObj(data.log_pb)?.impr_id);
+      return { olderCursor: more ? `${next}|${sid}` : void 0, endReached: !more };
+    };
+    const generalParams = {
+      search_channel: "aweme_general",
+      enable_history: first ? 1 : 0,
+      keyword,
+      search_source: "normal_search",
+      query_correct_type: 1,
+      is_filter_search: 0,
+      from_group_id: "",
+      offset,
+      count: 15,
+      need_filter_settings: first ? 1 : 0,
+      list_type: "single",
+      ...searchId ? { search_id: searchId } : {}
+    };
+    if (usersTab) {
+      let sawAnything = false;
+      try {
+        const data = await apiGet("/aweme/v1/web/general/search/single/", generalParams, searchCookies, context, referer);
+        sawAnything = true;
+        const nil = readSearchNil(data);
+        diag.push(searchDiagLine("/aweme/v1/web/general/search/single/", data, nil));
+        noteNil(data, nil);
+        const users = collectSearchUsers(data);
+        if (users.length) return { items: users, ...nextCursorOf(data) };
+      } catch (e) {
+        diag.push(`/aweme/v1/web/general/search/single/ error=${String(e).slice(0, 200)}`);
+      }
+      if (state.blocked === "") {
+        const params = {
+          search_channel: "aweme_user_web",
+          enable_history: 1,
+          keyword,
+          search_source: "normal_search",
+          query_correct_type: 1,
+          is_filter_search: 0,
+          from_group_id: "",
+          disable_rs: 0,
+          offset,
+          count: 12,
+          need_filter_settings: 1,
+          list_type: "single",
+          pc_search_top_1_params: '{"enable_ai_search_top_1":1}',
+          ...searchId ? { search_id: searchId } : {}
+        };
         try {
-          const data = await apiGet(attempt.path, attempt.params, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=user`);
+          const data = await apiGet("/aweme/v1/web/discover/search/", params, searchCookies, context, referer);
+          sawAnything = true;
+          const nil = readSearchNil(data);
+          diag.push(searchDiagLine("/aweme/v1/web/discover/search/", data, nil));
+          noteNil(data, nil);
           const users = collectSearchUsers(data);
-          if (users.length) {
-            const hasMore = data.has_more === 1 && users.length > 0;
-            const sid = str(asObj(data.log_pb)?.impr_id);
-            return { items: users, olderCursor: hasMore ? `${offset + users.length}|${sid}` : void 0, endReached: !hasMore };
-          }
-          diag.push(`${attempt.path} code=${str(data?.status_code)} msg=${str(data?.status_msg || data?.message)} keys=${Object.keys(data || {}).join(",")} dataLen=${arr(data?.data).length} userLen=${arr(data?.user_list).length}`);
+          if (users.length) return { items: users, ...nextCursorOf(data) };
         } catch (e) {
-          diag.push(`${attempt.path} error=${String(e).slice(0, 160)}`);
+          diag.push(`/aweme/v1/web/discover/search/ error=${String(e).slice(0, 200)}`);
         }
       }
-      return diagnosticPost(`\u6296\u97F3\u7528\u6237\u641C\u7D22\u65E0\u7ED3\u679C\u3002Cookie\u6570=${cookies.length}\uFF0C\u542BmsToken=${cookieValue(cookies, "msToken").length}\uFF0Cnames=${cookies.map((c) => c.name).join(",")}\u3002
-${diag.join("\n")}`);
+      const head2 = state.blocked === "verify" ? SEARCH_VERIFY_HINT : state.blocked === "login" ? SEARCH_LOGIN_HINT : sawAnything ? "\u6296\u97F3\u7528\u6237\u641C\u7D22\u65E0\u7ED3\u679C" : "\u6296\u97F3\u7528\u6237\u641C\u7D22\u8BF7\u6C42\u5931\u8D25";
+      return diagnosticPost(head2 + searchCookieSummary(cookies) + "\n" + diag.join("\n"));
     }
-    const attempts = [
-      { path: "/aweme/v1/web/search/item/", params: { ...videoBase } },
-      { path: "/aweme/v1/web/general/search/single/", params: { ...generalBase } }
-    ];
-    for (const attempt of attempts) {
+    try {
+      const data = await apiGet("/aweme/v1/web/general/search/single/", generalParams, searchCookies, context, referer);
+      const nil = readSearchNil(data);
+      diag.push(searchDiagLine("/aweme/v1/web/general/search/single/", data, nil));
+      noteNil(data, nil);
+      const posts = collectSearchPosts(data);
+      if (posts.length) {
+        return { items: posts.map((post) => ({ type: "post", post })), ...nextCursorOf(data) };
+      }
+    } catch (e) {
+      diag.push(`/aweme/v1/web/general/search/single/ error=${String(e).slice(0, 200)}`);
+    }
+    if (state.blocked === "") {
       try {
-        const data = await apiGet(attempt.path, attempt.params, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=video`);
+        const params = {
+          search_channel: "aweme_video_web",
+          enable_history: 1,
+          keyword,
+          search_source: "normal_search",
+          query_correct_type: 1,
+          is_filter_search: 0,
+          from_group_id: "",
+          disable_rs: 0,
+          offset,
+          count: 20,
+          need_filter_settings: 1,
+          list_type: "single",
+          pc_search_top_1_params: '{"enable_ai_search_top_1":1}',
+          ...searchId ? { search_id: searchId } : {}
+        };
+        const data = await apiGet("/aweme/v1/web/search/item/", params, searchCookies, context, referer);
+        const nil = readSearchNil(data);
+        diag.push(searchDiagLine("/aweme/v1/web/search/item/", data, nil));
+        noteNil(data, nil);
         const posts = collectSearchPosts(data);
         if (posts.length) {
-          const hasMore = data.has_more === 1 && posts.length > 0;
-          const sid = str(asObj(data.log_pb)?.impr_id);
-          return {
-            items: posts.map((post) => ({ type: "post", post })),
-            olderCursor: hasMore ? `${offset + posts.length}|${sid}` : void 0,
-            endReached: !hasMore
-          };
+          return { items: posts.map((post) => ({ type: "post", post })), ...nextCursorOf(data) };
         }
-        const first = arr(data?.data)[0];
-        diag.push(`${attempt.path} code=${str(data?.status_code)} msg=${str(data?.status_msg || data?.message)} keys=${Object.keys(data || {}).join(",")} dataLen=${arr(data?.data).length} firstKeys=${first ? Object.keys(first).slice(0, 8).join(",") : "-"}`);
       } catch (e) {
-        diag.push(`${attempt.path} error=${String(e).slice(0, 160)}`);
+        diag.push(`/aweme/v1/web/search/item/ error=${String(e).slice(0, 200)}`);
       }
     }
-    return diagnosticPost(`\u6296\u97F3\u89C6\u9891\u641C\u7D22\u65E0\u7ED3\u679C\u3002Cookie\u6570=${cookies.length}\uFF0C\u542BmsToken=${cookieValue(cookies, "msToken").length}\uFF0Cnames=${cookies.map((c) => c.name).join(",")}\u3002
-${diag.join("\n")}`);
+    const head = state.blocked === "verify" ? SEARCH_VERIFY_HINT : state.blocked === "login" ? SEARCH_LOGIN_HINT : "\u6296\u97F3\u89C6\u9891\u641C\u7D22\u65E0\u7ED3\u679C";
+    return diagnosticPost(head + searchCookieSummary(cookies) + "\n" + diag.join("\n"));
   }
   defineFlareSocialPlugin({
     login: {

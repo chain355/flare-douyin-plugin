@@ -91,16 +91,16 @@ function baseParams(): Record<string, string | number> {
 async function apiGet(path: string, params: Record<string, string | number>, cookies: Cookie[], context?: PluginInvocationContextV1, referer?: string): Promise<Record<string, any>> {
   const p = { ...baseParams(), ...params };
   let ms = cookieValue(cookies, "msToken");
-  if (path.includes("/search/")) {
-    const real = await fetchRealMsToken();
-    if (real) ms = real;
-  }
+  // 搜索接口额外校验 msToken：优先用本会话 Cookie 里绑定的那个；确实没有时才向 mssdk 申请一个。
+  if (!ms && path.includes("/search/")) ms = await fetchRealMsToken();
   if (ms) p.msToken = ms; else if (!p.msToken) p.msToken = fakeToken();
-  const verifyFp = cookieValue(cookies, "s_v_web_id");
-  if (verifyFp && !("verifyFp" in p)) { p.verifyFp = verifyFp; p.fp = verifyFp; }
+  const verifyFp = str(p.verifyFp) || cookieValue(cookies, "s_v_web_id");
+  delete p.verifyFp; delete p.fp;
   const uifid = cookieValue(cookies, "UIFID") || cookieValue(cookies, "UIFID_TEMP");
   if (uifid) p.uifid = uifid;
-  const { url } = signDouyinQuery(ORIGIN + path, p, UA, FP);
+  // 真实网页把 verifyFp/fp 放在 a_bogus 之后（不参与签名），这里照做。
+  const trailing = verifyFp ? `verifyFp=${encodeURIComponent(verifyFp)}&fp=${encodeURIComponent(verifyFp)}` : "";
+  const { url } = signDouyinQuery(ORIGIN + path, p, UA, FP, trailing);
   const res = await flare.http.request({
     method: "GET", url, cookies: cookies.map((c) => ({ name: c.name, value: c.value })),
     headers: {
@@ -115,6 +115,33 @@ async function apiGet(path: string, params: Record<string, string | number>, coo
   try { return asObj(JSON.parse(res.body)) || {}; } catch { fail("InvalidResponse", "error.json", "抖音响应不是有效 JSON"); }
   return {};
 }
+// 抖音网页端每个请求都会带 verifyFp / fp（值同 s_v_web_id Cookie，形如 verify_<36进制毫秒>_<rand>_...）。
+// 登录 WebView 往往来不及写入这个 JS 生成的 Cookie，而搜索接口缺了它会被风控判成空结果
+// （HTTP 200、status_code=0、data=[]、search_nil_info.search_nil_type=verify_check）。
+const FP_STORE = "douyinDevice";
+function makeVerifyFp(): string {
+  const alnum = "abcdefghijklmnopqrstuvwxyz0123456789";
+  const rnd = (n: number) => { let out = ""; for (let i = 0; i < n; i++) out += alnum[Math.floor(Math.random() * alnum.length)]; return out; };
+  return `verify_${Date.now().toString(36)}_${rnd(8)}_${rnd(4)}_${rnd(4)}_${rnd(4)}_${rnd(12)}`;
+}
+async function ensureVerifyFp(cookies: Cookie[], context: PluginInvocationContextV1): Promise<string> {
+  const existing = cookieValue(cookies, "s_v_web_id") || cookieValue(cookies, "verifyFp");
+  if (existing && existing.startsWith("verify_")) return existing;
+  const owner = context.accountId || "local";
+  try {
+    if (flare.storage?.open) {
+      const snap = await flare.storage.open(FP_STORE).read();
+      const saved = str(asObj(asObj(snap.values)?.[owner])?.fp);
+      if (saved) return saved;
+    }
+  } catch { /* ignore */ }
+  const fp = makeVerifyFp();
+  try {
+    if (flare.storage?.open) await flare.storage.open(FP_STORE).write({ set: { [owner]: { fp } as JsonValue } });
+  } catch { /* ignore */ }
+  return fp;
+}
+
 function fakeToken(): string {
   const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
   let out = ""; for (let i = 0; i < 128; i++) out += chars[Math.floor(Math.random() * chars.length)]; return out;
@@ -591,14 +618,23 @@ function collectSearchPosts(data: any): PostV1[] {
   const layers = [root];
   for (const extra of [asObj(root.data), asObj(asObj(root.data)?.data)]) if (extra) layers.push(extra);
   const raw: any[] = [];
+  const pushEntry = (item: any): void => {
+    const obj = asObj(item);
+    if (!obj) return;
+    const direct = asObj(obj.aweme_info) || asObj(obj.aweme) || (str(obj.aweme_id) ? obj : undefined);
+    if (direct) raw.push(direct);
+    for (const a of arr(obj.aweme_list)) if (asObj(a)) raw.push(a);
+    const mix = asObj(obj.aweme_mix_info);
+    if (mix) for (const a of arr(mix.mix_items)) if (asObj(a)) raw.push(a);
+    for (const sub of arr(obj.sub_card_list)) {
+      const aweme = asObj(asObj(asObj(sub)?.card_info)?.aweme_info);
+      if (aweme) raw.push(aweme);
+    }
+  };
   for (const layer of layers) {
     for (const list of [layer.data, layer.aweme_list, layer.items]) {
       if (!Array.isArray(list)) continue;
-      for (const item of list) {
-        const obj = asObj(item) || {};
-        const aweme = asObj(obj.aweme_info) || asObj(obj.aweme) || (str(obj.aweme_id) ? obj : undefined);
-        if (aweme) raw.push(aweme);
-      }
+      for (const item of list) pushEntry(item);
     }
   }
   const seen = new Set<string>();
@@ -613,11 +649,22 @@ function collectSearchPosts(data: any): PostV1[] {
 function collectSearchUsers(data: any): ProfileV1[] {
   const root = asObj(data) || {};
   const raw: any[] = [];
-  const take = (list: any) => { for (const item of arr(list)) { const o = asObj(item) || {}; const u = asObj(o.user_info) || asObj(o.user) || (str(o.uid) || str(o.sec_uid) ? o : undefined); if (u) raw.push(u); } };
-  take(root.user_list);
+  const take = (item: any) => {
+    const o = asObj(item);
+    if (!o) return;
+    const u = asObj(o.user_info) || asObj(o.user) || (str(o.uid) || str(o.sec_uid) ? o : undefined);
+    if (u) raw.push(u);
+    for (const sub of arr(o.user_list)) take(sub);
+  };
+  take(root);
   for (const layer of [asObj(root.data), asObj(asObj(root.data)?.data)]) {
-    if (!layer) continue;
-    take(layer.user_list); take(layer.data); take(layer.items);
+    if (layer) { take(layer); for (const list of [layer.user_list, layer.data, layer.items]) for (const it of arr(list)) take(it); }
+  }
+  for (const it of arr(root.data)) {
+    const o = asObj(it) || {};
+    for (const sub of arr(o.user_list)) take(sub);
+    for (const sub of arr(o.sub_card_list)) take(sub);
+    if (o.user_info) take(o);
   }
   const seen = new Set<string>();
   const users: ProfileV1[] = [];
@@ -628,81 +675,137 @@ function collectSearchUsers(data: any): ProfileV1[] {
   }
   return users;
 }
-function searchWebId(cookies: Cookie[]): string {
-  return cookieValue(cookies, "webid") || cookieValue(cookies, "web_id") || cookieValue(cookies, "s_v_web_id") || "";
+type SearchNil = { type: string; item: string };
+function readSearchNil(data: any): SearchNil {
+  const nil = asObj(asObj(data?.search_nil_info)) || {};
+  return { type: str(nil.search_nil_type), item: str(nil.search_nil_item) };
 }
+// 抖音搜索结果被清空时 HTTP 仍是 200、status_code 仍是 0，真正的原因写在 search_nil_info 里：
+//   verify_check → 被风控验证拦截（搜索渠道/参数与网页不一致、搜太多、指纹或登录态不被认可）
+//   need_login / status 2483 → 搜索不认识当前登录态
+function searchDiagLine(path: string, data: Record<string, any>, nil: SearchNil): string {
+  const extra = asObj(data.extra) || {};
+  return `${path} code=${str(data.status_code)} msg=${str(data.status_msg || data.message)} nil=${nil.type || "-"}/${nil.item || "-"} ` +
+    `cursor=${str(data.cursor)} has_more=${str(data.has_more)} logid=${str(extra.logid) || "-"} ` +
+    `aweme_list=${arr(data.aweme_list).length} data=${arr(data.data).length} user_list=${arr(data.user_list).length} ` +
+    `keys=${Object.keys(data).join(",")} extra=${JSON.stringify(extra).slice(0, 160)}`;
+}
+const SEARCH_VERIFY_HINT = "抖音搜索被风控验证拦截（verify_check）：接口返回 200 但结果被清空。请用登录该账号的浏览器（或手机抖音/网页版 www.douyin.com）搜索一次并完成弹出的验证，等几分钟后再回来重试，期间不要连续搜索。";
+const SEARCH_LOGIN_HINT = "抖音搜索不认可当前登录态（need_login / 2483）：请重新登录该抖音账号后再搜索。";
+function searchCookieSummary(cookies: Cookie[]): string {
+  return `Cookie数=${cookies.length}，含msToken=${cookieValue(cookies, "msToken").length}，含s_v_web_id=${cookieValue(cookies, "s_v_web_id") ? "是" : "否"}，names=${cookies.map((c) => c.name).join(",")}。`;
+}
+
+// 抖音网页端搜索有三条接口：
+//   /aweme/v1/web/general/search/single/  综合：只校验 a_bogus，插件可直接调用 ✅
+//   /aweme/v1/web/search/item/            视频 tab：网关还要 uifid+timestamp+x-secsdk-web-signature（secsdk 页面 JS 算），
+//                                         缺了会被清空，只能当兜底
+//   /aweme/v1/web/discover/search/        用户 tab：同上，也要 secsdk 签名
+// 并且 search_source 必须和"在搜索框输入后发起的搜索"一致（normal_search）；带 switch_tab 会被判成伪造的 tab 切换，
+// 上游直接回 search_nil_info.search_nil_type=verify_check，还会把整个搜索会话拖进校验冷却。
 async function searchPage(request: SearchPageRequestV1, context: PluginInvocationContextV1): Promise<PageV1<TimelineItemV1 | ProfileV1>> {
   const cookies = (await readSession(context)).cookies;
   const keyword = str(request.query).trim();
   if (!keyword) return { items: [], endReached: true };
   if (!cookies.length) return diagnosticPost("抖音搜索未读取到登录 Cookie，请在搜索页选择已登录的抖音账号。");
   const rawCursor = request.page.direction === "refresh" ? "" : str(request.page.cursor);
-  const [offsetText, searchId] = rawCursor.split("|");
-  const offset = Math.max(0, parseInt(offsetText || "0", 10) || 0);
-  const webid = searchWebId(cookies);
-  const pcTop = '{"enable_ai_search_top_1":1}';
-  const videoBase: Record<string, string | number> = {
-    search_channel: "aweme_video_web", enable_history: 1, keyword, search_source: "switch_tab",
-    query_correct_type: 1, is_filter_search: 0, from_group_id: "", disable_rs: 0,
-    offset, count: 20, need_filter_settings: 0, list_type: "single",
-    version_code: "170400", version_name: "17.4.0", pc_search_top_1_params: pcTop,
-    ...(webid ? { webid } : {}), ...(searchId ? { search_id: searchId } : {}),
-  };
-  const generalBase: Record<string, string | number> = {
-    ...videoBase, search_channel: "aweme_general", version_code: "190600", version_name: "19.6.0",
-  };
-  const userBase: Record<string, string | number> = {
-    search_channel: "aweme_user_web", keyword, search_source: "switch_tab",
-    query_correct_type: 1, is_filter_search: 0, from_group_id: "", disable_rs: 0,
-    offset, count: 20, need_filter_settings: 0, list_type: "single",
-    version_code: "170400", version_name: "17.4.0", pc_search_top_1_params: pcTop,
-    ...(webid ? { webid } : {}), ...(searchId ? { search_id: searchId } : {}),
-  };
+  const [cursorText, searchIdRaw] = rawCursor.split("|");
+  const offset = Math.max(0, parseInt(cursorText || "0", 10) || 0);
+  const searchId = str(searchIdRaw);
+  // 网页端每个 XHR 都成对带 verifyFp/fp（= s_v_web_id Cookie）；WebView 登录时这个 JS Cookie 常常没落下，补一枚并保持稳定。
+  const fp = await ensureVerifyFp(cookies, context);
+  const searchCookies: Cookie[] = cookieValue(cookies, "s_v_web_id") ? cookies : [...cookies, { name: "s_v_web_id", value: fp }];
+  const usersTab = request.tabId === "users";
+  const referer = ORIGIN + "/search/" + encodeURIComponent(keyword) + (usersTab ? "?type=user" : "?type=video");
+  const first = offset === 0;
   const diag: string[] = [];
-  if (request.tabId === "users") {
-    const attempts = [
-      { path: "/aweme/v1/web/discover/search/", params: { ...userBase } },
-      { path: "/aweme/v1/web/general/search/single/", params: { ...userBase } },
-    ];
-    for (const attempt of attempts) {
-      try {
-        const data = await apiGet(attempt.path, attempt.params, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=user`);
-        const users = collectSearchUsers(data);
-        if (users.length) {
-          const hasMore = data.has_more === 1 && users.length > 0;
-          const sid = str(asObj(data.log_pb)?.impr_id);
-          return { items: users, olderCursor: hasMore ? `${offset + users.length}|${sid}` : undefined, endReached: !hasMore };
-        }
-        diag.push(`${attempt.path} code=${str(data?.status_code)} msg=${str(data?.status_msg || data?.message)} keys=${Object.keys(data || {}).join(",")} dataLen=${arr(data?.data).length} userLen=${arr(data?.user_list).length}`);
-      } catch (e) { diag.push(`${attempt.path} error=${String(e).slice(0, 160)}`); }
-    }
-    return diagnosticPost(`抖音用户搜索无结果。Cookie数=${cookies.length}，含msToken=${cookieValue(cookies, "msToken").length}，names=${cookies.map((c) => c.name).join(",")}。
-${diag.join("\n")}`);
-  }
-  const attempts = [
-    { path: "/aweme/v1/web/search/item/", params: { ...videoBase } },
-    { path: "/aweme/v1/web/general/search/single/", params: { ...generalBase } },
-  ];
-  for (const attempt of attempts) {
+  const state: { blocked: "verify" | "login" | "" } = { blocked: "" };
+  const noteNil = (data: Record<string, any>, nil: SearchNil) => {
+    if (nil.type === "verify_check" || nil.item === "verify_check") state.blocked = "verify";
+    else if (numeric(data.status_code) === 2483 || nil.type === "need_login") state.blocked = "login";
+  };
+  const nextCursorOf = (data: Record<string, any>): { olderCursor?: string; endReached: boolean } => {
+    const nextRaw = numeric(data.cursor);
+    const next = nextRaw !== undefined && nextRaw > offset ? nextRaw : offset + 15;
+    const more = (data.has_more === 1 || data.has_more === true) && next > offset;
+    const sid = str(asObj(data.extra)?.logid) || searchId || str(asObj(data.log_pb)?.impr_id);
+    return { olderCursor: more ? `${next}|${sid}` : undefined, endReached: !more };
+  };
+
+  // 综合搜索的参数按网页端真实抓包（与 MyDouyin SearchGeneral 一致）。
+  const generalParams: Record<string, string | number> = {
+    search_channel: "aweme_general", enable_history: first ? 1 : 0, keyword, search_source: "normal_search",
+    query_correct_type: 1, is_filter_search: 0, from_group_id: "", offset, count: 15,
+    need_filter_settings: first ? 1 : 0, list_type: "single",
+    ...(searchId ? { search_id: searchId } : {}),
+  };
+
+  if (usersTab) {
+    // 用户 tab：先从综合结果里挑用户卡片；挑不到再试专门的用户搜索接口（需要 secsdk 签名，通常拿不到）。
+    let sawAnything = false;
     try {
-      const data = await apiGet(attempt.path, attempt.params, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=video`);
+      const data = await apiGet("/aweme/v1/web/general/search/single/", generalParams, searchCookies, context, referer);
+      sawAnything = true;
+      const nil = readSearchNil(data);
+      diag.push(searchDiagLine("/aweme/v1/web/general/search/single/", data, nil));
+      noteNil(data, nil);
+      const users = collectSearchUsers(data);
+      if (users.length) return { items: users, ...nextCursorOf(data) };
+    } catch (e) { diag.push(`/aweme/v1/web/general/search/single/ error=${String(e).slice(0, 200)}`); }
+    if (state.blocked === "") {
+      const params: Record<string, string | number> = {
+        search_channel: "aweme_user_web", enable_history: 1, keyword, search_source: "normal_search", query_correct_type: 1,
+        is_filter_search: 0, from_group_id: "", disable_rs: 0, offset, count: 12, need_filter_settings: 1, list_type: "single",
+        pc_search_top_1_params: '{"enable_ai_search_top_1":1}',
+        ...(searchId ? { search_id: searchId } : {}),
+      };
+      try {
+        const data = await apiGet("/aweme/v1/web/discover/search/", params, searchCookies, context, referer);
+        sawAnything = true;
+        const nil = readSearchNil(data);
+        diag.push(searchDiagLine("/aweme/v1/web/discover/search/", data, nil));
+        noteNil(data, nil);
+        const users = collectSearchUsers(data);
+        if (users.length) return { items: users, ...nextCursorOf(data) };
+      } catch (e) { diag.push(`/aweme/v1/web/discover/search/ error=${String(e).slice(0, 200)}`); }
+    }
+    const head = state.blocked === "verify" ? SEARCH_VERIFY_HINT : state.blocked === "login" ? SEARCH_LOGIN_HINT : (sawAnything ? "抖音用户搜索无结果" : "抖音用户搜索请求失败");
+    return diagnosticPost(head + searchCookieSummary(cookies) + "\n" + diag.join("\n"));
+  }
+
+  // 视频 tab：先走综合搜索（只要 a_bogus），无结果再兜底试视频接口。
+  try {
+    const data = await apiGet("/aweme/v1/web/general/search/single/", generalParams, searchCookies, context, referer);
+    const nil = readSearchNil(data);
+    diag.push(searchDiagLine("/aweme/v1/web/general/search/single/", data, nil));
+    noteNil(data, nil);
+    const posts = collectSearchPosts(data);
+    if (posts.length) {
+      return { items: posts.map((post) => ({ type: "post", post } as TimelineItemV1)), ...nextCursorOf(data) };
+    }
+  } catch (e) { diag.push(`/aweme/v1/web/general/search/single/ error=${String(e).slice(0, 200)}`); }
+
+  if (state.blocked === "") {
+    try {
+      const params: Record<string, string | number> = {
+        search_channel: "aweme_video_web", enable_history: 1, keyword, search_source: "normal_search", query_correct_type: 1,
+        is_filter_search: 0, from_group_id: "", disable_rs: 0, offset, count: 20, need_filter_settings: 1, list_type: "single",
+        pc_search_top_1_params: '{"enable_ai_search_top_1":1}',
+        ...(searchId ? { search_id: searchId } : {}),
+      };
+      const data = await apiGet("/aweme/v1/web/search/item/", params, searchCookies, context, referer);
+      const nil = readSearchNil(data);
+      diag.push(searchDiagLine("/aweme/v1/web/search/item/", data, nil));
+      noteNil(data, nil);
       const posts = collectSearchPosts(data);
       if (posts.length) {
-        const hasMore = data.has_more === 1 && posts.length > 0;
-        const sid = str(asObj(data.log_pb)?.impr_id);
-        return {
-          items: posts.map((post) => ({ type: "post", post } as TimelineItemV1)),
-          olderCursor: hasMore ? `${offset + posts.length}|${sid}` : undefined, endReached: !hasMore,
-        };
+        return { items: posts.map((post) => ({ type: "post", post } as TimelineItemV1)), ...nextCursorOf(data) };
       }
-      const first = arr(data?.data)[0];
-      diag.push(`${attempt.path} code=${str(data?.status_code)} msg=${str(data?.status_msg || data?.message)} keys=${Object.keys(data || {}).join(",")} dataLen=${arr(data?.data).length} firstKeys=${first ? Object.keys(first).slice(0, 8).join(",") : "-"}`);
-    } catch (e) { diag.push(`${attempt.path} error=${String(e).slice(0, 160)}`); }
+    } catch (e) { diag.push(`/aweme/v1/web/search/item/ error=${String(e).slice(0, 200)}`); }
   }
-  return diagnosticPost(`抖音视频搜索无结果。Cookie数=${cookies.length}，含msToken=${cookieValue(cookies, "msToken").length}，names=${cookies.map((c) => c.name).join(",")}。
-${diag.join("\n")}`);
+  const head = state.blocked === "verify" ? SEARCH_VERIFY_HINT : state.blocked === "login" ? SEARCH_LOGIN_HINT : "抖音视频搜索无结果";
+  return diagnosticPost(head + searchCookieSummary(cookies) + "\n" + diag.join("\n"));
 }
-
 defineFlareSocialPlugin({
   login: {
     browser: {
