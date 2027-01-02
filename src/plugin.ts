@@ -166,6 +166,52 @@ function baseParams(cookies: Cookie[]): Record<string, string | number> {
   };
 }
 type ApiOptions = { freshFp?: boolean };
+// Flare 宿主 flare.http.request 的请求校验（PluginHttpHost.validateRequest）：
+//   - 单次最多 64 条 Cookie，超了直接抛 "Too many HTTP cookies"（宿主回 host.invalid-request，登录检查就会一直失败）
+//   - Cookie 名要匹配 RFC token；值只允许 0x21、0x23-0x2B、0x2D-0x3A、0x3C-0x7E（空格、双引号、逗号、分号、非 ASCII 都会被拒）
+//   - 但登录页 WebView 快照里的 Cookie 不做这些校验（CookieSnapshotV1.requireValid 只查条数/名字/长度），
+//     抖音 web 全套 Cookie 下载下来常超过 64 条或带引号/逗号，所以发请求前统一清洗 + 按重要性限量。
+const COOKIE_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}$/;
+const COOKIE_VALUE_MAX = 4096;
+const COOKIE_COUNT_MAX = 60;
+const COOKIE_PRIORITY = [
+  "sessionid", "sessionid_ss", "sid_tt", "sid_guard", "uid_tt", "uid_tt_ss", "sid_ucp_v1", "ssid_ucp_v1", "uid_ucp_v1",
+  "passport_auth_status", "passport_auth_status_ss", "passport_csrf_token", "passport_csrf_token_default", "passport_assist_user", "passport_mfa_token",
+  "ttwid", "msToken", "s_v_web_id", "verifyFp", "UIFID", "UIFID_TEMP", "webid", "user_unique_id", "odin_tt", "n_mh", "web_sign_token", "x_tt_token",
+  "__ac_nonce", "__ac_signature", "__ac_referer", "bd_ticket_guard_client_data", "bd_ticket_guard_ticket", "bd_ticket_guard_tssign",
+  "bd_ticket_guard_did", "bd_ticket_guard_pubKey", "bd_ticket_guard_regenerate_keys_time", "bd_ticket_guard_generate_ticket_time", "d_ticket",
+];
+const COOKIE_PRIORITY_RANK = new Map(COOKIE_PRIORITY.map((n, i) => [n, i] as [string, number]));
+function cleanCookieValue(v: string): string {
+  let out = "";
+  for (const ch of String(v)) {
+    const code = ch.codePointAt(0) || 0;
+    if (code >= 0x21 && code <= 0x7e && code !== 0x22 && code !== 0x2c && code !== 0x3b) out += ch;
+    else out += encodeURIComponent(ch);
+  }
+  return out;
+}
+// 清洗全部 Cookie（去掉非法名字/超长值，非法字符百分号转义），用于登录成功后落库的凭证。
+function sanitizeCookies(cookies: Cookie[]): Cookie[] {
+  const map = new Map<string, string>();
+  for (const c of cookies || []) {
+    if (!c || typeof c.name !== "string" || typeof c.value !== "string") continue;
+    const name = c.name.trim();
+    if (!COOKIE_NAME_RE.test(name)) continue;
+    const value = cleanCookieValue(c.value);
+    if (value.length > COOKIE_VALUE_MAX) continue;
+    map.set(name, value);
+  }
+  return [...map.entries()].map(([name, value]) => ({ name, value }));
+}
+// 发 http.request 用的 Cookie：清洗 + 去重 + 最多 60 条（重要 Cookie 优先保留）。
+function requestCookies(cookies: Cookie[]): Cookie[] {
+  const all = sanitizeCookies(cookies);
+  if (all.length <= COOKIE_COUNT_MAX) return all;
+  const ranked = all.map((c, idx) => ({ c, rank: COOKIE_PRIORITY_RANK.has(c.name) ? COOKIE_PRIORITY_RANK.get(c.name)! : 1000 + idx }));
+  ranked.sort((a, b) => a.rank - b.rank);
+  return ranked.slice(0, COOKIE_COUNT_MAX).map((x) => x.c);
+}
 async function apiGet(path: string, params: Record<string, string | number>, cookies: Cookie[], context?: PluginInvocationContextV1, referer?: string, opts?: ApiOptions): Promise<Record<string, any>> {
   const dev = await deviceOf(context);
   // 每台设备固定一枚真实形状的浏览器指纹；verify_check 重试时换新（freshFp）。
@@ -189,21 +235,43 @@ async function apiGet(path: string, params: Record<string, string | number>, coo
   // 真实网页把 verifyFp/fp 放在 a_bogus 之后（不参与签名），这里照做。
   const trailing = verifyFp ? `verifyFp=${encodeURIComponent(verifyFp)}&fp=${encodeURIComponent(verifyFp)}` : "";
   const { url } = signDouyinQuery(ORIGIN + path, p, UA, bfp, trailing);
+  const sent = requestCookies(cookies);
+  const req = (redirect?: string): any => ({
+    method: "GET", url, cookies: sent,
+    headers: {
+      "User-Agent": UA, Referer: referer || ORIGIN + "/", Accept: "application/json, text/plain, */*", "Accept-Language": "zh-CN,zh;q=0.9",
+    },
+    timeoutMillis: REQUEST_TIMEOUT_MS,
+    ...(redirect ? { redirect } : {}),
+  });
+  const hostErrText = (e: any): string => {
+    const code = str(e?.code); const msg = str(e?.message);
+    return (code && msg && msg !== code ? `${code}：${msg}` : (code || msg || String(e))).slice(0, 180);
+  };
   let res: any;
   try {
-    res = await flare.http.request({
-      method: "GET", url, cookies: cookies.map((c) => ({ name: c.name, value: c.value })),
-      headers: {
-        "User-Agent": UA, Referer: referer || ORIGIN + "/", Accept: "application/json, text/plain, */*", "Accept-Language": "zh-CN,zh;q=0.9",
-      },
-      timeoutMillis: REQUEST_TIMEOUT_MS,
-    });
+    res = await flare.http.request(req());
   } catch (e) {
     // 宿主 http 失败是普通 Error，直接抛出会被运行时当成 fatal（累计 3 次就把整个插件暂停），这里转成带错误码的插件错误。
-    fail("Remote", "error.network", `抖音请求失败：${String((e as any)?.code || (e as any)?.message || e).slice(0, 120)}`);
+    const code = str((e as any)?.code);
+    if (code === "host.invalid-request") {
+      // host.invalid-request 可能来自宿主对请求/响应/重定向的校验（比如跨源 302、响应头异常）。
+      // 改用 manual 重定向再试一次：若是重定向问题，这次能拿到 3xx 状态与 Location，便于明确报错。
+      try {
+        res = await flare.http.request(req("manual"));
+      } catch (e2) {
+        fail("Remote", "error.network", `抖音请求失败：${hostErrText(e2)} · ${path} cookies=${cookies.length}→${sent.length}`);
+      }
+    } else {
+      fail("Remote", "error.network", `抖音请求失败：${hostErrText(e)} · ${path} cookies=${cookies.length}→${sent.length}`);
+    }
   }
   if (context) await updateCookies(res.headers, context);
-  if (res.status < 200 || res.status >= 300) fail("Remote", "error.http", `抖音请求失败（HTTP ${res.status}）`);
+  if (res.status >= 300 && res.status < 400) {
+    const loc = str(res.redirectUrl) || str(asObj(res.headers)?.location) || "-";
+    fail("Remote", "error.http", `抖音请求被重定向（HTTP ${res.status} → ${String(loc).slice(0, 120)}）`);
+  }
+  if (res.status < 200 || res.status >= 300) fail("Remote", "error.http", `抖音请求失败（HTTP ${res.status}）· ${path} cookies=${cookies.length}→${sent.length}`);
   if (!res.body.trim()) fail("Remote", "error.empty", "抖音返回空内容，登录态可能已失效");
   try { return asObj(JSON.parse(res.body)) || {}; } catch { fail("InvalidResponse", "error.json", "抖音响应不是有效 JSON"); }
   return {};
@@ -220,7 +288,7 @@ async function ensureWebid(cookies: Cookie[], context: PluginInvocationContextV1
   try {
     const res = await flare.http.request({
       method: "GET", url: ORIGIN + "/?recommend=1",
-      cookies: cookies.map((c) => ({ name: c.name, value: c.value })),
+      cookies: requestCookies(cookies),
       headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "zh-CN,zh;q=0.9" },
       timeoutMillis: 6000,
     });
@@ -928,7 +996,7 @@ defineFlareSocialPlugin({
             type: "success",
             value: {
               accountId: profile.key.id, origin: context.origin,
-              credential: { cookies: cookies.map(({ name, value }) => ({ name, value })) },
+              credential: { cookies: sanitizeCookies(cookies) as unknown as JsonValue },
               profile, capabilities: CAPABILITIES,
             },
           };

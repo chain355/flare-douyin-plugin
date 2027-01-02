@@ -3539,6 +3539,78 @@
       msToken: ""
     };
   }
+  var COOKIE_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}$/;
+  var COOKIE_VALUE_MAX = 4096;
+  var COOKIE_COUNT_MAX = 60;
+  var COOKIE_PRIORITY = [
+    "sessionid",
+    "sessionid_ss",
+    "sid_tt",
+    "sid_guard",
+    "uid_tt",
+    "uid_tt_ss",
+    "sid_ucp_v1",
+    "ssid_ucp_v1",
+    "uid_ucp_v1",
+    "passport_auth_status",
+    "passport_auth_status_ss",
+    "passport_csrf_token",
+    "passport_csrf_token_default",
+    "passport_assist_user",
+    "passport_mfa_token",
+    "ttwid",
+    "msToken",
+    "s_v_web_id",
+    "verifyFp",
+    "UIFID",
+    "UIFID_TEMP",
+    "webid",
+    "user_unique_id",
+    "odin_tt",
+    "n_mh",
+    "web_sign_token",
+    "x_tt_token",
+    "__ac_nonce",
+    "__ac_signature",
+    "__ac_referer",
+    "bd_ticket_guard_client_data",
+    "bd_ticket_guard_ticket",
+    "bd_ticket_guard_tssign",
+    "bd_ticket_guard_did",
+    "bd_ticket_guard_pubKey",
+    "bd_ticket_guard_regenerate_keys_time",
+    "bd_ticket_guard_generate_ticket_time",
+    "d_ticket"
+  ];
+  var COOKIE_PRIORITY_RANK = new Map(COOKIE_PRIORITY.map((n, i) => [n, i]));
+  function cleanCookieValue(v) {
+    let out = "";
+    for (const ch of String(v)) {
+      const code = ch.codePointAt(0) || 0;
+      if (code >= 33 && code <= 126 && code !== 34 && code !== 44 && code !== 59) out += ch;
+      else out += encodeURIComponent(ch);
+    }
+    return out;
+  }
+  function sanitizeCookies(cookies) {
+    const map = /* @__PURE__ */ new Map();
+    for (const c of cookies || []) {
+      if (!c || typeof c.name !== "string" || typeof c.value !== "string") continue;
+      const name = c.name.trim();
+      if (!COOKIE_NAME_RE.test(name)) continue;
+      const value = cleanCookieValue(c.value);
+      if (value.length > COOKIE_VALUE_MAX) continue;
+      map.set(name, value);
+    }
+    return [...map.entries()].map(([name, value]) => ({ name, value }));
+  }
+  function requestCookies(cookies) {
+    const all = sanitizeCookies(cookies);
+    if (all.length <= COOKIE_COUNT_MAX) return all;
+    const ranked = all.map((c, idx) => ({ c, rank: COOKIE_PRIORITY_RANK.has(c.name) ? COOKIE_PRIORITY_RANK.get(c.name) : 1e3 + idx }));
+    ranked.sort((a, b) => a.rank - b.rank);
+    return ranked.slice(0, COOKIE_COUNT_MAX).map((x) => x.c);
+  }
   async function apiGet(path, params, cookies, context, referer, opts) {
     const dev = await deviceOf(context);
     let bfp = dev.bfp;
@@ -3561,25 +3633,46 @@
     if (webid) p.webid = webid;
     const trailing = verifyFp ? `verifyFp=${encodeURIComponent(verifyFp)}&fp=${encodeURIComponent(verifyFp)}` : "";
     const { url } = signDouyinQuery(ORIGIN + path, p, UA, bfp, trailing);
+    const sent = requestCookies(cookies);
+    const req = (redirect) => ({
+      method: "GET",
+      url,
+      cookies: sent,
+      headers: {
+        "User-Agent": UA,
+        Referer: referer || ORIGIN + "/",
+        Accept: "application/json, text/plain, */*",
+        "Accept-Language": "zh-CN,zh;q=0.9"
+      },
+      timeoutMillis: REQUEST_TIMEOUT_MS,
+      ...redirect ? { redirect } : {}
+    });
+    const hostErrText = (e) => {
+      const code = str(e?.code);
+      const msg = str(e?.message);
+      return (code && msg && msg !== code ? `${code}\uFF1A${msg}` : code || msg || String(e)).slice(0, 180);
+    };
     let res;
     try {
-      res = await flare.http.request({
-        method: "GET",
-        url,
-        cookies: cookies.map((c) => ({ name: c.name, value: c.value })),
-        headers: {
-          "User-Agent": UA,
-          Referer: referer || ORIGIN + "/",
-          Accept: "application/json, text/plain, */*",
-          "Accept-Language": "zh-CN,zh;q=0.9"
-        },
-        timeoutMillis: REQUEST_TIMEOUT_MS
-      });
+      res = await flare.http.request(req());
     } catch (e) {
-      fail("Remote", "error.network", `\u6296\u97F3\u8BF7\u6C42\u5931\u8D25\uFF1A${String(e?.code || e?.message || e).slice(0, 120)}`);
+      const code = str(e?.code);
+      if (code === "host.invalid-request") {
+        try {
+          res = await flare.http.request(req("manual"));
+        } catch (e2) {
+          fail("Remote", "error.network", `\u6296\u97F3\u8BF7\u6C42\u5931\u8D25\uFF1A${hostErrText(e2)} \xB7 ${path} cookies=${cookies.length}\u2192${sent.length}`);
+        }
+      } else {
+        fail("Remote", "error.network", `\u6296\u97F3\u8BF7\u6C42\u5931\u8D25\uFF1A${hostErrText(e)} \xB7 ${path} cookies=${cookies.length}\u2192${sent.length}`);
+      }
     }
     if (context) await updateCookies(res.headers, context);
-    if (res.status < 200 || res.status >= 300) fail("Remote", "error.http", `\u6296\u97F3\u8BF7\u6C42\u5931\u8D25\uFF08HTTP ${res.status}\uFF09`);
+    if (res.status >= 300 && res.status < 400) {
+      const loc = str(res.redirectUrl) || str(asObj(res.headers)?.location) || "-";
+      fail("Remote", "error.http", `\u6296\u97F3\u8BF7\u6C42\u88AB\u91CD\u5B9A\u5411\uFF08HTTP ${res.status} \u2192 ${String(loc).slice(0, 120)}\uFF09`);
+    }
+    if (res.status < 200 || res.status >= 300) fail("Remote", "error.http", `\u6296\u97F3\u8BF7\u6C42\u5931\u8D25\uFF08HTTP ${res.status}\uFF09\xB7 ${path} cookies=${cookies.length}\u2192${sent.length}`);
     if (!res.body.trim()) fail("Remote", "error.empty", "\u6296\u97F3\u8FD4\u56DE\u7A7A\u5185\u5BB9\uFF0C\u767B\u5F55\u6001\u53EF\u80FD\u5DF2\u5931\u6548");
     try {
       return asObj(JSON.parse(res.body)) || {};
@@ -3599,7 +3692,7 @@
       const res = await flare.http.request({
         method: "GET",
         url: ORIGIN + "/?recommend=1",
-        cookies: cookies.map((c) => ({ name: c.name, value: c.value })),
+        cookies: requestCookies(cookies),
         headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "zh-CN,zh;q=0.9" },
         timeoutMillis: 6e3
       });
@@ -4366,7 +4459,7 @@
               value: {
                 accountId: profile.key.id,
                 origin: context.origin,
-                credential: { cookies: cookies.map(({ name, value }) => ({ name, value })) },
+                credential: { cookies: sanitizeCookies(cookies) },
                 profile,
                 capabilities: CAPABILITIES
               }
