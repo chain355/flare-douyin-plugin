@@ -106,6 +106,31 @@ function fakeToken(): string {
   const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
   let out = ""; for (let i = 0; i < 128; i++) out += chars[Math.floor(Math.random() * chars.length)]; return out;
 }
+function mergeSetCookies(cookieMap: Map<string, string>, headers: any): void {
+  for (const [k, vals] of Object.entries(headers || {})) {
+    if (k.toLowerCase() !== "set-cookie") continue;
+    const lines: any[] = Array.isArray(vals) ? vals : [vals];
+    for (const line of lines) {
+      const m = /^([^=;\s]+)=([^;]*)/.exec(String(line));
+      if (m && m[1] && m[2]) cookieMap.set(m[1], m[2]);
+    }
+  }
+}
+async function enrichLoginCookies(cookieMap: Map<string, string>): Promise<void> {
+  try {
+    const res = await flare.http.request({
+      method: "GET", url: ORIGIN + "/",
+      cookies: [...cookieMap.entries()].map(([name, value]) => ({ name, value })),
+      headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "zh-CN,zh;q=0.9" },
+      timeoutMillis: 15000,
+    });
+    mergeSetCookies(cookieMap, res?.headers);
+  } catch { /* ignore */ }
+  try {
+    const ms = await fetchRealMsToken();
+    if (ms) cookieMap.set("msToken", ms);
+  } catch { /* ignore */ }
+}
 async function profileSelf(cookies: Cookie[], context?: PluginInvocationContextV1): Promise<ProfileV1 | undefined> {
   const data = await apiGet("/aweme/v1/web/user/profile/self/", {}, cookies, context);
   const user = asObj(data.user);
@@ -456,7 +481,7 @@ async function searchPage(request: SearchPageRequestV1, context: PluginInvocatio
         diag.push(`${attempt.path} code=${str(data?.status_code)} msg=${str(data?.status_msg || data?.message)} keys=${Object.keys(data || {}).join(",")} dataLen=${arr(data?.data).length} userLen=${arr(data?.user_list).length}`);
       } catch (e) { diag.push(`${attempt.path} error=${String(e).slice(0, 160)}`); }
     }
-    return diagnosticPost(`抖音用户搜索无结果。Cookie数=${cookies.length}，含msToken=${cookieValue(cookies, "msToken").length}。
+    return diagnosticPost(`抖音用户搜索无结果。Cookie数=${cookies.length}，含msToken=${cookieValue(cookies, "msToken").length}，names=${cookies.map((c) => c.name).join(",")}。
 ${diag.join("\n")}`);
   }
   const attempts = [
@@ -479,7 +504,7 @@ ${diag.join("\n")}`);
       diag.push(`${attempt.path} code=${str(data?.status_code)} msg=${str(data?.status_msg || data?.message)} keys=${Object.keys(data || {}).join(",")} dataLen=${arr(data?.data).length} firstKeys=${first ? Object.keys(first).slice(0, 8).join(",") : "-"}`);
     } catch (e) { diag.push(`${attempt.path} error=${String(e).slice(0, 160)}`); }
   }
-  return diagnosticPost(`抖音视频搜索无结果。Cookie数=${cookies.length}，含msToken=${cookieValue(cookies, "msToken").length}。
+  return diagnosticPost(`抖音视频搜索无结果。Cookie数=${cookies.length}，含msToken=${cookieValue(cookies, "msToken").length}，names=${cookies.map((c) => c.name).join(",")}。
 ${diag.join("\n")}`);
 }
 
@@ -496,6 +521,8 @@ defineFlareSocialPlugin({
         if (!profile) return { type: "pending" };
         const cookieMap = new Map<string, string>();
         for (const c of cookies) cookieMap.set(c.name, c.value);
+        // 登录刚完成时 WebView 往往只来得及写入 sessionid 等 5 个 Cookie，补齐首页下发的设备 Cookie 与真实 msToken。
+        await enrichLoginCookies(cookieMap);
         try {
           const secUid = String((profile.url || "").split("/user/")[1] || "");
           if (secUid) {

@@ -3511,6 +3511,34 @@
     for (let i = 0; i < 128; i++) out += chars[Math.floor(Math.random() * chars.length)];
     return out;
   }
+  function mergeSetCookies(cookieMap, headers) {
+    for (const [k, vals] of Object.entries(headers || {})) {
+      if (k.toLowerCase() !== "set-cookie") continue;
+      const lines = Array.isArray(vals) ? vals : [vals];
+      for (const line of lines) {
+        const m = /^([^=;\s]+)=([^;]*)/.exec(String(line));
+        if (m && m[1] && m[2]) cookieMap.set(m[1], m[2]);
+      }
+    }
+  }
+  async function enrichLoginCookies(cookieMap) {
+    try {
+      const res = await flare.http.request({
+        method: "GET",
+        url: ORIGIN + "/",
+        cookies: [...cookieMap.entries()].map(([name, value]) => ({ name, value })),
+        headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "zh-CN,zh;q=0.9" },
+        timeoutMillis: 15e3
+      });
+      mergeSetCookies(cookieMap, res?.headers);
+    } catch {
+    }
+    try {
+      const ms = await fetchRealMsToken();
+      if (ms) cookieMap.set("msToken", ms);
+    } catch {
+    }
+  }
   async function profileSelf(cookies, context) {
     const data = await apiGet("/aweme/v1/web/user/profile/self/", {}, cookies, context);
     const user = asObj(data.user);
@@ -3953,7 +3981,7 @@
           diag.push(`${attempt.path} error=${String(e).slice(0, 160)}`);
         }
       }
-      return diagnosticPost(`\u6296\u97F3\u7528\u6237\u641C\u7D22\u65E0\u7ED3\u679C\u3002Cookie\u6570=${cookies.length}\uFF0C\u542BmsToken=${cookieValue(cookies, "msToken").length}\u3002
+      return diagnosticPost(`\u6296\u97F3\u7528\u6237\u641C\u7D22\u65E0\u7ED3\u679C\u3002Cookie\u6570=${cookies.length}\uFF0C\u542BmsToken=${cookieValue(cookies, "msToken").length}\uFF0Cnames=${cookies.map((c) => c.name).join(",")}\u3002
 ${diag.join("\n")}`);
     }
     const attempts = [
@@ -3979,7 +4007,7 @@ ${diag.join("\n")}`);
         diag.push(`${attempt.path} error=${String(e).slice(0, 160)}`);
       }
     }
-    return diagnosticPost(`\u6296\u97F3\u89C6\u9891\u641C\u7D22\u65E0\u7ED3\u679C\u3002Cookie\u6570=${cookies.length}\uFF0C\u542BmsToken=${cookieValue(cookies, "msToken").length}\u3002
+    return diagnosticPost(`\u6296\u97F3\u89C6\u9891\u641C\u7D22\u65E0\u7ED3\u679C\u3002Cookie\u6570=${cookies.length}\uFF0C\u542BmsToken=${cookieValue(cookies, "msToken").length}\uFF0Cnames=${cookies.map((c) => c.name).join(",")}\u3002
 ${diag.join("\n")}`);
   }
   defineFlareSocialPlugin({
@@ -3997,6 +4025,7 @@ ${diag.join("\n")}`);
           if (!profile) return { type: "pending" };
           const cookieMap = /* @__PURE__ */ new Map();
           for (const c of cookies) cookieMap.set(c.name, c.value);
+          await enrichLoginCookies(cookieMap);
           try {
             const secUid = String((profile.url || "").split("/user/")[1] || "");
             if (secUid) {
