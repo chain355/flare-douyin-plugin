@@ -3355,10 +3355,21 @@
         if (Array.isArray(v)) for (const x of v) lines.push(String(x));
         else if (typeof v === "string") lines.push(v);
       }
+      const okToken = (t) => !!t && t.length >= 60 && t.length <= 400 && /^[A-Za-z0-9_\-.%=]+$/.test(t);
       for (const line of lines) {
         const m = /(?:^|[;, ])msToken=([^;]+)/.exec(line);
-        if (m && m[1] && m[1].length >= 80 && m[1].length <= 260) {
-          cached = m[1];
+        const t = m && m[1] ? m[1].trim() : "";
+        if (okToken(t)) {
+          cached = t;
+          return cached;
+        }
+      }
+      for (const [k, v] of Object.entries(headers)) {
+        if (k.toLowerCase() !== "x-ms-token") continue;
+        const raw = Array.isArray(v) ? String(v[0] || "") : String(v || "");
+        const t = raw.trim();
+        if (okToken(t)) {
+          cached = t;
           return cached;
         }
       }
@@ -3482,7 +3493,7 @@
       if (flare.storage?.open) {
         const snap = await flare.storage.open(FP_STORE).read();
         const saved = asObj(asObj(snap.values)?.[owner]);
-        if (saved) info = { bfp: str(saved.bfp) || void 0, webid: str(saved.webid) || void 0, wAt: numeric(saved.wAt) };
+        if (saved) info = { bfp: str(saved.bfp) || void 0, webid: str(saved.webid) || void 0, wAt: numeric(saved.wAt), fakeMs: str(saved.fakeMs) || void 0 };
       }
     } catch {
     }
@@ -3541,7 +3552,7 @@
   }
   var COOKIE_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}$/;
   var COOKIE_VALUE_MAX = 4096;
-  var COOKIE_COUNT_MAX = 60;
+  var COOKIE_COUNT_MAX = 64;
   var COOKIE_PRIORITY = [
     "sessionid",
     "sessionid_ss",
@@ -3580,7 +3591,19 @@
     "bd_ticket_guard_pubKey",
     "bd_ticket_guard_regenerate_keys_time",
     "bd_ticket_guard_generate_ticket_time",
-    "d_ticket"
+    "bd_ticket_guard_client_data",
+    "bd_ticket_guard_client_data_v2",
+    "bd-web-sign-page-guard",
+    "bd_ticket_guard_consumer_version",
+    "bd_ticket_guard_core_version",
+    "sdk_source_info",
+    "has_biz_token",
+    "biz_trace_id",
+    "d_ticket",
+    "device_web_cpu_core",
+    "device_web_memory_size",
+    "dy_sheight",
+    "dy_swidth"
   ];
   var COOKIE_PRIORITY_RANK = new Map(COOKIE_PRIORITY.map((n, i) => [n, i]));
   function cleanCookieValue(v) {
@@ -3611,6 +3634,42 @@
     ranked.sort((a, b) => a.rank - b.rank);
     return ranked.slice(0, COOKIE_COUNT_MAX).map((x) => x.c);
   }
+  async function stableFakeMsToken(context) {
+    const dev = await deviceOf(context);
+    if (dev.fakeMs && dev.fakeMs.length >= 100) return dev.fakeMs;
+    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let out = "";
+    for (let i = 0; i < 120; i++) out += chars[Math.floor(Math.random() * chars.length)];
+    await saveDevice(context, { fakeMs: out });
+    return out;
+  }
+  async function ensureSessionMsToken(cookies, context) {
+    const dev = await deviceOf(context);
+    const existing = cookieValue(cookies, "msToken");
+    if (existing && existing.length >= 60 && existing !== dev.fakeMs) return { cookies, token: existing, src: "cookie" };
+    let token = "";
+    let src = "";
+    try {
+      token = await fetchRealMsToken(3500);
+      if (token) src = "mssdk";
+    } catch {
+    }
+    if (!token) {
+      token = existing && existing === dev.fakeMs ? existing : await stableFakeMsToken(context);
+      src = "stable";
+    }
+    const next = [...cookies.filter((c) => c.name !== "msToken"), { name: "msToken", value: token }];
+    if (context && context.scope === "account" && context.credentialAvailable) {
+      try {
+        const fresh = cookiesFromCredential(await flare.credential.read());
+        const map = new Map(fresh.map((c) => [c.name, c.value]));
+        map.set("msToken", token);
+        await flare.credential.replace({ cookies: sanitizeCookies([...map.entries()].map(([name, value]) => ({ name, value }))) });
+      } catch {
+      }
+    }
+    return { cookies: next, token, src };
+  }
   async function apiGet(path, params, cookies, context, referer, opts) {
     const dev = await deviceOf(context);
     let bfp = dev.bfp;
@@ -3619,10 +3678,19 @@
       if (context) await saveDevice(context, { bfp });
     }
     const p = { ...baseParams(cookies), ...params };
+    let reqCookiesBase = cookies;
     let ms = cookieValue(cookies, "msToken");
-    if (!ms && path.includes("/search/")) ms = await fetchRealMsToken();
-    if (ms) p.msToken = ms;
-    else if (!p.msToken) p.msToken = fakeToken();
+    if (!ms) {
+      if (path.includes("/search/")) {
+        const ensured = await ensureSessionMsToken(cookies, context);
+        ms = ensured.token;
+        reqCookiesBase = ensured.cookies;
+      } else {
+        ms = await stableFakeMsToken(context);
+        reqCookiesBase = [...cookies.filter((c) => c.name !== "msToken"), { name: "msToken", value: ms }];
+      }
+    }
+    p.msToken = ms;
     delete p.verifyFp;
     delete p.fp;
     const sV = cookieValue(cookies, "s_v_web_id") || cookieValue(cookies, "verifyFp");
@@ -3633,7 +3701,7 @@
     if (webid) p.webid = webid;
     const trailing = verifyFp ? `verifyFp=${encodeURIComponent(verifyFp)}&fp=${encodeURIComponent(verifyFp)}` : "";
     const { url } = signDouyinQuery(ORIGIN + path, p, UA, bfp, trailing);
-    const sent = requestCookies(cookies);
+    const sent = requestCookies(reqCookiesBase);
     const req = (redirect) => ({
       method: "GET",
       url,
@@ -3707,12 +3775,6 @@
     } catch {
     }
     return "";
-  }
-  function fakeToken() {
-    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let out = "";
-    for (let i = 0; i < 128; i++) out += chars[Math.floor(Math.random() * chars.length)];
-    return out;
   }
   async function profileSelf(cookies, context) {
     const data = await apiGet("/aweme/v1/web/user/profile/self/", {}, cookies, context);
@@ -4303,14 +4365,15 @@
     const [cursorText, searchIdRaw] = rawCursor.split("|");
     const offset = Math.max(0, parseInt(cursorText || "0", 10) || 0);
     const searchId = str(searchIdRaw);
-    const searchCookies = cookies;
+    const msInfo = await ensureSessionMsToken(cookies, context);
+    let searchCookies = msInfo.cookies;
     const usersTab = request.tabId === "users";
     const referer = ORIGIN + "/search/" + encodeURIComponent(keyword) + (usersTab ? "?type=user" : "?type=video");
     const first = offset === 0;
     const diag = [];
     const state = { blocked: "" };
     const webid = await ensureWebid(cookies, context);
-    diag.push(`env webid=${webid ? "yes" : "no"} uifid=${cookieValue(cookies, "UIFID") ? "yes" : "no"} verifyFp=${cookieValue(cookies, "s_v_web_id") ? "yes" : "no"} ua=Chrome/${UA_VERSION}`);
+    diag.push(`env webid=${webid ? "yes" : "no"} uifid=${cookieValue(cookies, "UIFID") ? "yes" : "no"} verifyFp=${cookieValue(cookies, "s_v_web_id") ? "yes" : "no"} msToken=${msInfo.src}(${msInfo.token.length}) cookies=${cookies.length}\u2192${searchCookies.length} ua=Chrome/${UA_VERSION}`);
     const noteNil = (data, nil) => {
       if (nil.type === "verify_check" || nil.item === "verify_check") state.blocked = "verify";
       else if (numeric(data.status_code) === 2483 || nil.type === "need_login") state.blocked = "login";
@@ -4390,7 +4453,7 @@
         }
       }
       const head2 = state.blocked === "verify" ? SEARCH_VERIFY_HINT : state.blocked === "login" ? SEARCH_LOGIN_HINT : sawAnything ? "\u6296\u97F3\u7528\u6237\u641C\u7D22\u65E0\u7ED3\u679C" : "\u6296\u97F3\u7528\u6237\u641C\u7D22\u8BF7\u6C42\u5931\u8D25";
-      return diagnosticPost(head2 + searchCookieSummary(cookies) + "\n" + diag.join("\n"));
+      return diagnosticPost(head2 + searchCookieSummary(searchCookies) + "\n" + diag.join("\n"));
     }
     const generalData = await callGeneral();
     if (generalData) {
@@ -4430,7 +4493,7 @@
       }
     }
     const head = state.blocked === "verify" ? SEARCH_VERIFY_HINT : state.blocked === "login" ? SEARCH_LOGIN_HINT : "\u6296\u97F3\u89C6\u9891\u641C\u7D22\u65E0\u7ED3\u679C";
-    return diagnosticPost(head + searchCookieSummary(cookies) + "\n" + diag.join("\n"));
+    return diagnosticPost(head + searchCookieSummary(searchCookies) + "\n" + diag.join("\n"));
   }
   defineFlareSocialPlugin({
     login: {

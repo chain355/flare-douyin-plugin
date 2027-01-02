@@ -18,9 +18,18 @@ export async function fetchRealMsToken(timeoutMs = 15000): Promise<string> {
       if (k.toLowerCase() !== "set-cookie") continue;
       if (Array.isArray(v)) for (const x of v) lines.push(String(x)); else if (typeof v === "string") lines.push(v);
     }
+    const okToken = (t: string): boolean => !!t && t.length >= 60 && t.length <= 400 && /^[A-Za-z0-9_\-.%=]+$/.test(t);
     for (const line of lines) {
       const m = /(?:^|[;, ])msToken=([^;]+)/.exec(line);
-      if (m && m[1] && m[1].length >= 80 && m[1].length <= 260) { cached = m[1]; return cached; }
+      const t = m && m[1] ? m[1].trim() : "";
+      if (okToken(t)) { cached = t; return cached; }
+    }
+    // mssdk 还会把 token 放在 x-ms-token 响应头里（access-control-expose-headers 暴露的就是它）。
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() !== "x-ms-token") continue;
+      const raw = Array.isArray(v) ? String(v[0] || "") : String(v || "");
+      const t = raw.trim();
+      if (okToken(t)) { cached = t; return cached; }
     }
   } catch {}
   return "";

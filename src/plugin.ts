@@ -101,7 +101,7 @@ async function updateCookies(headers: Record<string, string[]>, context: PluginI
 //   bfp    a_bogus 用的浏览器指纹（真实 Chrome 形状，随机一次后固定）
 //   webid  网页端每个 XHR 都带的 webid（= localStorage __tea_cache_tokens_6383 里的 user_unique_id）
 //   wAt    上次尝试从首页 HTML 抓 webid 的时间，避免每次搜索都白抓一次
-type DeviceInfo = { bfp?: string; webid?: string; wAt?: number };
+type DeviceInfo = { bfp?: string; webid?: string; wAt?: number; fakeMs?: string };
 const deviceMemo = new Map<string, DeviceInfo>();
 function randInt(min: number, max: number): number { return min + Math.floor(Math.random() * (max - min + 1)); }
 function genBrowserFp(platform = "Win32"): string {
@@ -126,7 +126,7 @@ async function deviceOf(context?: PluginInvocationContextV1): Promise<DeviceInfo
     if (flare.storage?.open) {
       const snap = await flare.storage.open(FP_STORE).read();
       const saved = asObj(asObj(snap.values)?.[owner]);
-      if (saved) info = { bfp: str(saved.bfp) || undefined, webid: str(saved.webid) || undefined, wAt: numeric(saved.wAt) };
+      if (saved) info = { bfp: str(saved.bfp) || undefined, webid: str(saved.webid) || undefined, wAt: numeric(saved.wAt), fakeMs: str(saved.fakeMs) || undefined };
     }
   } catch { /* ignore */ }
   deviceMemo.set(owner, info);
@@ -173,13 +173,14 @@ type ApiOptions = { freshFp?: boolean };
 //     抖音 web 全套 Cookie 下载下来常超过 64 条或带引号/逗号，所以发请求前统一清洗 + 按重要性限量。
 const COOKIE_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}$/;
 const COOKIE_VALUE_MAX = 4096;
-const COOKIE_COUNT_MAX = 60;
+const COOKIE_COUNT_MAX = 64;
 const COOKIE_PRIORITY = [
   "sessionid", "sessionid_ss", "sid_tt", "sid_guard", "uid_tt", "uid_tt_ss", "sid_ucp_v1", "ssid_ucp_v1", "uid_ucp_v1",
   "passport_auth_status", "passport_auth_status_ss", "passport_csrf_token", "passport_csrf_token_default", "passport_assist_user", "passport_mfa_token",
   "ttwid", "msToken", "s_v_web_id", "verifyFp", "UIFID", "UIFID_TEMP", "webid", "user_unique_id", "odin_tt", "n_mh", "web_sign_token", "x_tt_token",
   "__ac_nonce", "__ac_signature", "__ac_referer", "bd_ticket_guard_client_data", "bd_ticket_guard_ticket", "bd_ticket_guard_tssign",
-  "bd_ticket_guard_did", "bd_ticket_guard_pubKey", "bd_ticket_guard_regenerate_keys_time", "bd_ticket_guard_generate_ticket_time", "d_ticket",
+  "bd_ticket_guard_did", "bd_ticket_guard_pubKey", "bd_ticket_guard_regenerate_keys_time", "bd_ticket_guard_generate_ticket_time", "bd_ticket_guard_client_data", "bd_ticket_guard_client_data_v2",
+  "bd-web-sign-page-guard", "bd_ticket_guard_consumer_version", "bd_ticket_guard_core_version", "sdk_source_info", "has_biz_token", "biz_trace_id", "d_ticket", "device_web_cpu_core", "device_web_memory_size", "dy_sheight", "dy_swidth",
 ];
 const COOKIE_PRIORITY_RANK = new Map(COOKIE_PRIORITY.map((n, i) => [n, i] as [string, number]));
 function cleanCookieValue(v: string): string {
@@ -212,16 +213,56 @@ function requestCookies(cookies: Cookie[]): Cookie[] {
   ranked.sort((a, b) => a.rank - b.rank);
   return ranked.slice(0, COOKIE_COUNT_MAX).map((x) => x.c);
 }
+// 没有真实 msToken 时的兜底：同一账号生成一枚稳定的 120 位字母数字串（真浏览器同一会话内 msToken 稳定，
+// 每次请求都换随机串反而像脚本；mafqla 也是这个做法）。
+async function stableFakeMsToken(context?: PluginInvocationContextV1): Promise<string> {
+  const dev = await deviceOf(context);
+  if (dev.fakeMs && dev.fakeMs.length >= 100) return dev.fakeMs;
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  let out = ""; for (let i = 0; i < 120; i++) out += chars[Math.floor(Math.random() * chars.length)];
+  await saveDevice(context, { fakeMs: out });
+  return out;
+}
+// 确保会话有可用的 msToken Cookie：网页端每个 XHR 的 query 参数 msToken 与 Cookie msToken 是同一枚值。
+// 登录 WebView 快照经常没落下 msToken（实测 66 条 Cookie 里没有它），只给 query 塞一个而 Cookie 里没有，
+// 风控对不上就返回 verify_check。这里补齐 Cookie 并写回凭证，后续所有请求都带同一枚。
+async function ensureSessionMsToken(cookies: Cookie[], context?: PluginInvocationContextV1): Promise<{ cookies: Cookie[]; token: string; src: string }> {
+  const dev = await deviceOf(context);
+  const existing = cookieValue(cookies, "msToken");
+  if (existing && existing.length >= 60 && existing !== dev.fakeMs) return { cookies, token: existing, src: "cookie" };
+  let token = ""; let src = "";
+  try { token = await fetchRealMsToken(3500); if (token) src = "mssdk"; } catch { /* ignore */ }
+  if (!token) { token = existing && existing === dev.fakeMs ? existing : await stableFakeMsToken(context); src = "stable"; }
+  const next: Cookie[] = [...cookies.filter((c) => c.name !== "msToken"), { name: "msToken", value: token }];
+  if (context && context.scope === "account" && context.credentialAvailable) {
+    try {
+      const fresh = cookiesFromCredential(await flare.credential.read());
+      const map = new Map(fresh.map((c) => [c.name, c.value] as [string, string]));
+      map.set("msToken", token);
+      await flare.credential.replace({ cookies: sanitizeCookies([...map.entries()].map(([name, value]) => ({ name, value }))) as unknown as JsonValue });
+    } catch { /* best effort */ }
+  }
+  return { cookies: next, token, src };
+}
 async function apiGet(path: string, params: Record<string, string | number>, cookies: Cookie[], context?: PluginInvocationContextV1, referer?: string, opts?: ApiOptions): Promise<Record<string, any>> {
   const dev = await deviceOf(context);
   // 每台设备固定一枚真实形状的浏览器指纹；verify_check 重试时换新（freshFp）。
   let bfp = dev.bfp;
   if (!bfp || opts?.freshFp) { bfp = genBrowserFp(); if (context) await saveDevice(context, { bfp }); }
   const p = { ...baseParams(cookies), ...params };
+  // msToken 必须同时在 query 参数和 Cookie 里且值一致；Cookie 里没有时搜索走 mssdk 申请真 token，其余接口用稳定串兜底。
+  let reqCookiesBase = cookies;
   let ms = cookieValue(cookies, "msToken");
-  // 搜索接口额外校验 msToken：优先用本会话 Cookie 里绑定的那个；确实没有时才向 mssdk 申请一个。
-  if (!ms && path.includes("/search/")) ms = await fetchRealMsToken();
-  if (ms) p.msToken = ms; else if (!p.msToken) p.msToken = fakeToken();
+  if (!ms) {
+    if (path.includes("/search/")) {
+      const ensured = await ensureSessionMsToken(cookies, context);
+      ms = ensured.token; reqCookiesBase = ensured.cookies;
+    } else {
+      ms = await stableFakeMsToken(context);
+      reqCookiesBase = [...cookies.filter((c) => c.name !== "msToken"), { name: "msToken", value: ms }];
+    }
+  }
+  p.msToken = ms;
   delete p.verifyFp; delete p.fp;
   // verifyFp/fp 只带真实签发的 s_v_web_id；不再伪造 verify_* 值（伪造值对不上任何签发记录，反而可疑）。
   const sV = cookieValue(cookies, "s_v_web_id") || cookieValue(cookies, "verifyFp");
@@ -235,7 +276,7 @@ async function apiGet(path: string, params: Record<string, string | number>, coo
   // 真实网页把 verifyFp/fp 放在 a_bogus 之后（不参与签名），这里照做。
   const trailing = verifyFp ? `verifyFp=${encodeURIComponent(verifyFp)}&fp=${encodeURIComponent(verifyFp)}` : "";
   const { url } = signDouyinQuery(ORIGIN + path, p, UA, bfp, trailing);
-  const sent = requestCookies(cookies);
+  const sent = requestCookies(reqCookiesBase);
   const req = (redirect?: string): any => ({
     method: "GET", url, cookies: sent,
     headers: {
@@ -859,7 +900,9 @@ async function searchPage(request: SearchPageRequestV1, context: PluginInvocatio
   const offset = Math.max(0, parseInt(cursorText || "0", 10) || 0);
   const searchId = str(searchIdRaw);
   // 不再往 Cookie 里伪造 s_v_web_id：verifyFp/fp 只在会话里真有抖音签发的 s_v_web_id 时才带（见 apiGet）。
-  const searchCookies = cookies;
+  // msToken 必须同时在 query 参数和 Cookie 里且值一致（登录快照常常没落下它，这里补齐并落库）。
+  const msInfo = await ensureSessionMsToken(cookies, context);
+  let searchCookies = msInfo.cookies;
   const usersTab = request.tabId === "users";
   const referer = ORIGIN + "/search/" + encodeURIComponent(keyword) + (usersTab ? "?type=user" : "?type=video");
   const first = offset === 0;
@@ -867,7 +910,7 @@ async function searchPage(request: SearchPageRequestV1, context: PluginInvocatio
   const state: { blocked: string } = { blocked: "" };
   // 网页端每个 XHR 都带 webid（localStorage 里的 user_unique_id）；能拿到就带上，拿不到不阻塞搜索。
   const webid = await ensureWebid(cookies, context);
-  diag.push(`env webid=${webid ? "yes" : "no"} uifid=${cookieValue(cookies, "UIFID") ? "yes" : "no"} verifyFp=${cookieValue(cookies, "s_v_web_id") ? "yes" : "no"} ua=Chrome/${UA_VERSION}`);
+  diag.push(`env webid=${webid ? "yes" : "no"} uifid=${cookieValue(cookies, "UIFID") ? "yes" : "no"} verifyFp=${cookieValue(cookies, "s_v_web_id") ? "yes" : "no"} msToken=${msInfo.src}(${msInfo.token.length}) cookies=${cookies.length}→${searchCookies.length} ua=Chrome/${UA_VERSION}`);
   const noteNil = (data: Record<string, any>, nil: SearchNil) => {
     if (nil.type === "verify_check" || nil.item === "verify_check") state.blocked = "verify";
     else if (numeric(data.status_code) === 2483 || nil.type === "need_login") state.blocked = "login";
@@ -930,7 +973,7 @@ async function searchPage(request: SearchPageRequestV1, context: PluginInvocatio
       } catch (e) { diag.push(`/aweme/v1/web/discover/search/ error=${String(e).slice(0, 200)}`); }
     }
     const head = state.blocked === "verify" ? SEARCH_VERIFY_HINT : state.blocked === "login" ? SEARCH_LOGIN_HINT : (sawAnything ? "抖音用户搜索无结果" : "抖音用户搜索请求失败");
-    return diagnosticPost(head + searchCookieSummary(cookies) + "\n" + diag.join("\n"));
+    return diagnosticPost(head + searchCookieSummary(searchCookies) + "\n" + diag.join("\n"));
   }
 
   // 视频 tab：先走综合搜索（只要 a_bogus），无结果再兜底试视频接口。
@@ -961,7 +1004,7 @@ async function searchPage(request: SearchPageRequestV1, context: PluginInvocatio
     } catch (e) { diag.push(`/aweme/v1/web/search/item/ error=${String(e).slice(0, 200)}`); }
   }
   const head = state.blocked === "verify" ? SEARCH_VERIFY_HINT : state.blocked === "login" ? SEARCH_LOGIN_HINT : "抖音视频搜索无结果";
-  return diagnosticPost(head + searchCookieSummary(cookies) + "\n" + diag.join("\n"));
+  return diagnosticPost(head + searchCookieSummary(searchCookies) + "\n" + diag.join("\n"));
 }
 defineFlareSocialPlugin({
   login: {
