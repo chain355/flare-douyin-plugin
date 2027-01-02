@@ -3681,7 +3681,7 @@
   }
   async function fetchAuthorPosts(user, cookies) {
     try {
-      const data = await apiGet("/aweme/v1/web/aweme/post/", { sec_user_id: user.secUid, max_cursor: 0, count: 6, locate_query: "false" }, cookies);
+      const data = await apiGet("/aweme/v1/web/aweme/post/", { sec_user_id: user.secUid, max_cursor: 0, count: 3, locate_query: "false" }, cookies);
       return arr(data.aweme_list).map(mapPost).filter((p) => Boolean(p));
     } catch {
       return [];
@@ -3709,7 +3709,7 @@
       }
     }
     if (!users.length) return { items: [], endReached: true };
-    const span = 100;
+    const span = 80;
     const start = page.direction === "older" ? Math.max(0, parseInt(page.cursor || "0", 10) || 0) : 0;
     const slice = users.slice(start, start + span);
     const posts = [];
@@ -3720,12 +3720,10 @@
     }
     posts.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
     const next = start + slice.length;
-    const hasMore = next < users.length;
-    const capped = posts.slice(0, Math.max(20, page.limit || 30));
     return {
-      items: capped.map((post) => ({ type: "post", post })),
-      olderCursor: hasMore || posts.length > capped.length ? String(Math.min(next, users.length)) : void 0,
-      endReached: !hasMore && posts.length <= capped.length
+      items: posts.map((post) => ({ type: "post", post })),
+      olderCursor: next < users.length ? String(next) : void 0,
+      endReached: next >= users.length
     };
   }
   async function fetchOtherProfile(secUid, cookies, context) {

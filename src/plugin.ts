@@ -237,7 +237,7 @@ function diagnosticPost(message: string): PageV1<TimelineItemV1 | ProfileV1> {
 }
 async function fetchAuthorPosts(user: FollowUser, cookies: Cookie[]): Promise<PostV1[]> {
   try {
-    const data = await apiGet("/aweme/v1/web/aweme/post/", { sec_user_id: user.secUid, max_cursor: 0, count: 6, locate_query: "false" }, cookies);
+    const data = await apiGet("/aweme/v1/web/aweme/post/", { sec_user_id: user.secUid, max_cursor: 0, count: 3, locate_query: "false" }, cookies);
     return arr(data.aweme_list).map(mapPost).filter((p): p is PostV1 => Boolean(p));
   } catch { return []; }
 }
@@ -264,8 +264,8 @@ async function timelinePage(page: PageRequestV1, context: PluginInvocationContex
     } catch { /* keep cached list */ }
   }
   if (!users.length) return { items: [], endReached: true };
-  // 刷新时采样更多关注对象（而非只有前 8 个），每个作者取最近 6 条，避免大量新作品被漏刷。
-  const span = 100;
+  // 刷新时采样更多关注对象（而非只有前 8 个），每个作者取最近 3 条，避免大量新作品被漏刷。
+  const span = 80;
   const start = page.direction === "older" ? Math.max(0, parseInt(page.cursor || "0", 10) || 0) : 0;
   const slice = users.slice(start, start + span);
   const posts: PostV1[] = [];
@@ -276,13 +276,10 @@ async function timelinePage(page: PageRequestV1, context: PluginInvocationContex
   }
   posts.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
   const next = start + slice.length;
-  const hasMore = next < users.length;
-  // 单页返回过多会卡 UI，刷新时只给最新一段，其余通过 older 分页继续取。
-  const capped = posts.slice(0, Math.max(20, page.limit || 30));
   return {
-    items: capped.map((post) => ({ type: "post", post } as TimelineItemV1)),
-    olderCursor: hasMore || posts.length > capped.length ? String(Math.min(next, users.length)) : undefined,
-    endReached: !hasMore && posts.length <= capped.length,
+    items: posts.map((post) => ({ type: "post", post } as TimelineItemV1)),
+    olderCursor: next < users.length ? String(next) : undefined,
+    endReached: next >= users.length,
   };
 }
 
