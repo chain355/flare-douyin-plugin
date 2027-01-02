@@ -74,7 +74,7 @@ function baseParams(): Record<string, string | number> {
     msToken: "",
   };
 }
-async function apiGet(path: string, params: Record<string, string | number>, cookies: Cookie[], context?: PluginInvocationContextV1): Promise<Record<string, any>> {
+async function apiGet(path: string, params: Record<string, string | number>, cookies: Cookie[], context?: PluginInvocationContextV1, referer?: string): Promise<Record<string, any>> {
   const p = { ...baseParams(), ...params };
   const ms = cookieValue(cookies, "msToken");
   if (ms) p.msToken = ms; else if (!p.msToken) p.msToken = fakeToken();
@@ -86,7 +86,7 @@ async function apiGet(path: string, params: Record<string, string | number>, coo
   const res = await flare.http.request({
     method: "GET", url, cookies: cookies.map((c) => ({ name: c.name, value: c.value })),
     headers: {
-      "User-Agent": UA, Referer: ORIGIN + "/", Accept: "application/json, text/plain, */*", "Accept-Language": "zh-CN,zh;q=0.9",
+      "User-Agent": UA, Referer: referer || ORIGIN + "/", Accept: "application/json, text/plain, */*", "Accept-Language": "zh-CN,zh;q=0.9",
       "x-tt-argus": "1", ...(uifid ? { uifid } : {}),
     },
     timeoutMillis: 25000,
@@ -359,9 +359,9 @@ async function searchPage(request: SearchPageRequestV1, context: PluginInvocatio
   if (request.tabId === "users") {
     try {
       const data = await apiGet("/aweme/v1/web/discover/search/", {
-        search_channel: "aweme_user_web", keyword, type: 1, count: 20, offset,
-        search_source: "normal_search", query_correct_type: 1, is_filter_search: 0,
-      }, cookies, context);
+        search_channel: "aweme_user_web", keyword, search_source: "normal_search", query_correct_type: 1,
+        is_filter_search: 0, offset, count: 18,
+      }, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=user`);
       const rawUsers = arr(data.user_list).map((item) => asObj(item)?.user_info || asObj(item)?.user || asObj(item)).filter(Boolean);
       const seen = new Set<string>();
       const items: ProfileV1[] = [];
@@ -375,11 +375,13 @@ async function searchPage(request: SearchPageRequestV1, context: PluginInvocatio
     } catch { return { items: [], endReached: true }; }
   }
   try {
-    const data = await apiGet("/aweme/v1/web/general/search/single/", {
-      search_channel: "aweme_video_web", keyword, offset, count: 10,
-      search_source: "normal_search", query_correct_type: 1, is_filter_search: 0,
-    }, cookies, context);
-    const rawItems = arr(data.data).map((item) => {
+    // 网页版视频搜索结果接口；search_channel 必须使用 aweme_video_web。
+    const data = await apiGet("/aweme/v1/web/search/item/", {
+      search_channel: "aweme_video_web", sort_type: 0, publish_time: 0, keyword,
+      search_source: "normal_search", query_correct_type: 1, is_filter_search: 0, offset, count: 20,
+    }, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=video`);
+    const source = arr(data.data).length ? arr(data.data) : arr(data.aweme_list);
+    const rawItems = source.map((item) => {
       const obj = asObj(item);
       return asObj(obj?.aweme_info) || (obj && str(obj.aweme_id) ? obj : undefined);
     }).filter(Boolean);

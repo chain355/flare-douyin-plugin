@@ -3431,7 +3431,7 @@
       msToken: ""
     };
   }
-  async function apiGet(path, params, cookies, context) {
+  async function apiGet(path, params, cookies, context, referer) {
     const p = { ...baseParams(), ...params };
     const ms = cookieValue(cookies, "msToken");
     if (ms) p.msToken = ms;
@@ -3450,7 +3450,7 @@
       cookies: cookies.map((c) => ({ name: c.name, value: c.value })),
       headers: {
         "User-Agent": UA,
-        Referer: ORIGIN + "/",
+        Referer: referer || ORIGIN + "/",
         Accept: "application/json, text/plain, */*",
         "Accept-Language": "zh-CN,zh;q=0.9",
         "x-tt-argus": "1",
@@ -3788,13 +3788,12 @@
         const data = await apiGet("/aweme/v1/web/discover/search/", {
           search_channel: "aweme_user_web",
           keyword,
-          type: 1,
-          count: 20,
-          offset,
           search_source: "normal_search",
           query_correct_type: 1,
-          is_filter_search: 0
-        }, cookies, context);
+          is_filter_search: 0,
+          offset,
+          count: 18
+        }, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=user`);
         const rawUsers = arr(data.user_list).map((item) => asObj(item)?.user_info || asObj(item)?.user || asObj(item)).filter(Boolean);
         const seen = /* @__PURE__ */ new Set();
         const items = [];
@@ -3811,16 +3810,19 @@
       }
     }
     try {
-      const data = await apiGet("/aweme/v1/web/general/search/single/", {
+      const data = await apiGet("/aweme/v1/web/search/item/", {
         search_channel: "aweme_video_web",
+        sort_type: 0,
+        publish_time: 0,
         keyword,
-        offset,
-        count: 10,
         search_source: "normal_search",
         query_correct_type: 1,
-        is_filter_search: 0
-      }, cookies, context);
-      const rawItems = arr(data.data).map((item) => {
+        is_filter_search: 0,
+        offset,
+        count: 20
+      }, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=video`);
+      const source = arr(data.data).length ? arr(data.data) : arr(data.aweme_list);
+      const rawItems = source.map((item) => {
         const obj = asObj(item);
         return asObj(obj?.aweme_info) || (obj && str(obj.aweme_id) ? obj : void 0);
       }).filter(Boolean);
