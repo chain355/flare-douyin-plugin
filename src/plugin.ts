@@ -175,13 +175,19 @@ async function apiGet(path: string, params: Record<string, string | number>, coo
   // 真实网页把 verifyFp/fp 放在 a_bogus 之后（不参与签名），这里照做。
   const trailing = verifyFp ? `verifyFp=${encodeURIComponent(verifyFp)}&fp=${encodeURIComponent(verifyFp)}` : "";
   const { url } = signDouyinQuery(ORIGIN + path, p, UA, bfp, trailing);
-  const res = await flare.http.request({
-    method: "GET", url, cookies: cookies.map((c) => ({ name: c.name, value: c.value })),
-    headers: {
-      "User-Agent": UA, Referer: referer || ORIGIN + "/", Accept: "application/json, text/plain, */*", "Accept-Language": "zh-CN,zh;q=0.9",
-    },
-    timeoutMillis: REQUEST_TIMEOUT_MS,
-  });
+  let res: any;
+  try {
+    res = await flare.http.request({
+      method: "GET", url, cookies: cookies.map((c) => ({ name: c.name, value: c.value })),
+      headers: {
+        "User-Agent": UA, Referer: referer || ORIGIN + "/", Accept: "application/json, text/plain, */*", "Accept-Language": "zh-CN,zh;q=0.9",
+      },
+      timeoutMillis: REQUEST_TIMEOUT_MS,
+    });
+  } catch (e) {
+    // 宿主 http 失败是普通 Error，直接抛出会被运行时当成 fatal（累计 3 次就把整个插件暂停），这里转成带错误码的插件错误。
+    fail("Remote", "error.network", `抖音请求失败：${String((e as any)?.code || (e as any)?.message || e).slice(0, 120)}`);
+  }
   if (context) await updateCookies(res.headers, context);
   if (res.status < 200 || res.status >= 300) fail("Remote", "error.http", `抖音请求失败（HTTP ${res.status}）`);
   if (!res.body.trim()) fail("Remote", "error.empty", "抖音返回空内容，登录态可能已失效");
@@ -227,20 +233,26 @@ function mergeSetCookies(cookieMap: Map<string, string>, headers: any): void {
     }
   }
 }
+// 登录收尾时补齐设备 Cookie / msToken：必须限时（登录 check 单次调用有 30 秒硬超时），
+// 已经有 ttwid / msToken 时直接跳过，避免登录流程被拖超时导致插件被运行时判 fatal 并暂停。
 async function enrichLoginCookies(cookieMap: Map<string, string>): Promise<void> {
-  try {
-    const res = await flare.http.request({
-      method: "GET", url: ORIGIN + "/",
-      cookies: [...cookieMap.entries()].map(([name, value]) => ({ name, value })),
-      headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "zh-CN,zh;q=0.9" },
-      timeoutMillis: 15000,
-    });
-    mergeSetCookies(cookieMap, res?.headers);
-  } catch { /* ignore */ }
-  try {
-    const ms = await fetchRealMsToken();
-    if (ms) cookieMap.set("msToken", ms);
-  } catch { /* ignore */ }
+  if (!cookieMap.get("ttwid")) {
+    try {
+      const res = await flare.http.request({
+        method: "GET", url: ORIGIN + "/",
+        cookies: [...cookieMap.entries()].map(([name, value]) => ({ name, value })),
+        headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "zh-CN,zh;q=0.9" },
+        timeoutMillis: 4000,
+      });
+      mergeSetCookies(cookieMap, res?.headers);
+    } catch { /* ignore */ }
+  }
+  if (!cookieMap.get("msToken")) {
+    try {
+      const ms = await fetchRealMsToken(4000);
+      if (ms) cookieMap.set("msToken", ms);
+    } catch { /* ignore */ }
+  }
 }
 async function profileSelf(cookies: Cookie[], context?: PluginInvocationContextV1): Promise<ProfileV1 | undefined> {
   const data = await apiGet("/aweme/v1/web/user/profile/self/", {}, cookies, context);
@@ -261,13 +273,14 @@ function mapProfile(user: any, preferSecUid = false): ProfileV1 {
 }
 function numeric(v: any): number | undefined { const n = Number(v); return Number.isFinite(n) ? n : undefined; }
 
-async function fetchFollowing(cookies: Cookie[], secUid: string, userId: string): Promise<FollowUser[]> {
+async function fetchFollowing(cookies: Cookie[], secUid: string, userId: string, deadlineAt?: number): Promise<FollowUser[]> {
   const users: FollowUser[] = [];
   const seen = new Set<string>();
   let offset = 0; let total = 0;
-  // 最多 30 页，并受整次调用预算约束（callStartedAt），避免把 30 秒调用预算吃光。
+  // 最多 30 页，并受整次调用预算约束（time budget），避免把 30 秒调用预算吃光。
+  const budgetEnd = deadlineAt ?? (callStartedAt ? callStartedAt + REFRESH_DEADLINE_MS : Date.now() + REFRESH_DEADLINE_MS);
   for (let page = 0; page < 30; page++) {
-    if (Date.now() - (callStartedAt || Date.now()) > REFRESH_DEADLINE_MS) break;
+    if (Date.now() > budgetEnd) break;
     const data = await apiGet("/aweme/v1/web/user/following/list/", {
       user_id: userId, sec_user_id: secUid, offset, min_time: 0, max_time: 0, count: 20, source_type: 4, gps_access: 0, address_book_access: 0, is_top: 1,
     }, cookies);
@@ -893,44 +906,51 @@ defineFlareSocialPlugin({
     browser: {
       begin() { return { type: "webCookie", startUrl: ORIGIN + "/" }; },
       async check(request, context) {
-        const probe = context.origin + "/";
-        const rawCookies = request.cookies.cookies.filter((c) => c.value && (c.sourceUrl === probe || c.sourceUrl.startsWith(context.origin)));
-        const cookies = rawCookies.map(({ name, value }) => ({ name, value }));
-        if (!cookieValue(cookies, "sessionid") && !cookieValue(cookies, "sessionid_ss")) return { type: "pending" };
-        // 登录成功那一刻 WebView 往往只写完 sessionid 等 5 个 Cookie，页面里的 security-sdk 还没把
-        // s_v_web_id / UIFID 等 JS Cookie 写下来；立刻收尾会丢掉这些 Cookie，搜索等风控接口随后被 verify_check 清空。
-        // 所以校验通过后再多等一会（最多 LOGIN_COOKIE_WAIT_MS），等它们出现再落库；超时也照常完成登录。
-        const pending = asObj(request.pendingPayload) || {};
-        let profile: ProfileV1 | undefined = asObj(pending.profile) ? (pending.profile as unknown as ProfileV1) : undefined;
-        let waitSince = numeric(pending.waitSince) ?? 0;
-        if (!profile) {
-          profile = await profileSelf(cookies, context);
-          if (!profile) return { type: "pending" };
-          waitSince = Date.now();
-        }
-        const hasJsCookies = !!cookieValue(cookies, "s_v_web_id") && !!cookieValue(cookies, "UIFID");
-        if (!hasJsCookies && Date.now() - waitSince < LOGIN_COOKIE_WAIT_MS) {
-          return { type: "pending", pendingPayload: { waitSince, profile: profile as unknown as JsonValue } };
-        }
-        const cookieMap = new Map<string, string>();
-        for (const c of cookies) cookieMap.set(c.name, c.value);
-        // 登录刚完成时 WebView 往往只来得及写入 sessionid 等 5 个 Cookie，补齐首页下发的设备 Cookie 与真实 msToken。
-        await enrichLoginCookies(cookieMap);
         try {
-          const secUid = String((profile.url || "").split("/user/")[1] || "");
-          if (secUid) {
-            const following = await fetchFollowing([...cookieMap.entries()].map(([name, value]) => ({ name, value })), secUid, profile.key.id);
-            if (following.length) await saveFollowing(profile.key.id, following, Date.now());
+          const probe = context.origin + "/";
+          const rawCookies = request.cookies.cookies.filter((c) => c.value && (c.sourceUrl === probe || c.sourceUrl.startsWith(context.origin)));
+          const cookies = rawCookies.map(({ name, value }) => ({ name, value }));
+          if (!cookieValue(cookies, "sessionid") && !cookieValue(cookies, "sessionid_ss")) return { type: "pending" };
+          // 登录成功那一刻 WebView 往往只写完 sessionid 等 5 个 Cookie，页面里的 security-sdk 还没把
+          // s_v_web_id / UIFID 等 JS Cookie 写下来；立刻收尾会丢掉这些 Cookie，搜索等风控接口随后被 verify_check 清空。
+          // 所以校验通过后再多等一会（最多 LOGIN_COOKIE_WAIT_MS），等它们出现再落库；超时也照常完成登录。
+          const pending = asObj(request.pendingPayload) || {};
+          let profile: ProfileV1 | undefined = asObj(pending.profile) ? (pending.profile as unknown as ProfileV1) : undefined;
+          let waitSince = numeric(pending.waitSince) ?? 0;
+          if (!profile) {
+            profile = await profileSelf(cookies, context);
+            if (!profile) return { type: "pending" };
+            waitSince = Date.now();
           }
-        } catch { /* 登录已成功，关注列表留待首次刷新补拉 */ }
-        return {
-          type: "success",
-          value: {
-            accountId: profile.key.id, origin: context.origin,
-            credential: { cookies: [...cookieMap.entries()].map(([name, value]) => ({ name, value })) },
-            profile, capabilities: CAPABILITIES,
-          },
-        };
+          const hasJsCookies = !!cookieValue(cookies, "s_v_web_id") && !!cookieValue(cookies, "UIFID");
+          if (!hasJsCookies && Date.now() - waitSince < LOGIN_COOKIE_WAIT_MS) {
+            return { type: "pending", pendingPayload: { waitSince, profile: profile as unknown as JsonValue } };
+          }
+          const cookieMap = new Map<string, string>();
+          for (const c of cookies) cookieMap.set(c.name, c.value);
+          // 收尾补全都限时、失败不抛出：登录 check 单次调用超 30 秒或被判异常，都会让运行时把插件判 fatal，
+          // 连续 3 次就会把整个抖音插件暂停（表现就是登录时插件被 APP 强停、Cookie 采集中断）。
+          try { await enrichLoginCookies(cookieMap); } catch { /* ignore */ }
+          try {
+            const secUid = String((profile.url || "").split("/user/")[1] || "");
+            if (secUid) {
+              // 关注列表只跑 8 秒预算，剩余部分留给首次时间线刷新再补；绝不在这里把登录调用拖过 30 秒。
+              const following = await fetchFollowing([...cookieMap.entries()].map(([name, value]) => ({ name, value })), secUid, profile.key.id, Date.now() + 8000);
+              if (following.length) await saveFollowing(profile.key.id, following, Date.now()).catch(() => undefined);
+            }
+          } catch { /* 登录已成功，关注列表留待首次刷新补拉 */ }
+          return {
+            type: "success",
+            value: {
+              accountId: profile.key.id, origin: context.origin,
+              credential: { cookies: [...cookieMap.entries()].map(([name, value]) => ({ name, value })) },
+              profile, capabilities: CAPABILITIES,
+            },
+          };
+        } catch {
+          // 任何异常（网络失败、宿主错误等）都退回 pending，让 Flare 下一次轮询重试，而不是抛出去触发运行时 fatal。
+          return { type: "pending" };
+        }
       },
     },
   },
