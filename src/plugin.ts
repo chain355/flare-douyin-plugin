@@ -193,6 +193,16 @@ function mapPost(aweme: any): PostV1 | undefined {
   };
 }
 
+function diagnosticPost(message: string): PageV1<TimelineItemV1 | ProfileV1> {
+  const post: PostV1 = {
+    key: { id: `diag-${Date.now()}`, host: HOST },
+    author: { key: { id: "douyin-search-diagnostic", host: HOST }, handle: "douyin", displayName: "抖音搜索诊断" },
+    createdAt: new Date().toISOString(),
+    content: { format: "plain", value: message.slice(0, 1200) },
+    url: `${ORIGIN}/`,
+  };
+  return { items: [{ type: "post", post } as TimelineItemV1], endReached: true };
+}
 async function fetchAuthorPosts(user: FollowUser, cookies: Cookie[]): Promise<PostV1[]> {
   try {
     const data = await apiGet("/aweme/v1/web/aweme/post/", { sec_user_id: user.secUid, max_cursor: 0, count: 3, locate_query: "false" }, cookies);
@@ -405,7 +415,7 @@ async function searchPage(request: SearchPageRequestV1, context: PluginInvocatio
   const cookies = (await readSession(context)).cookies;
   const keyword = str(request.query).trim();
   if (!keyword) return { items: [], endReached: true };
-  if (!cookies.length) fail("AuthenticationRequired", "error.sessionExpired", "抖音搜索需要登录账号，请在搜索页切换到已登录的抖音账号或重新登录");
+  if (!cookies.length) return diagnosticPost("抖音搜索未读取到登录 Cookie，请在搜索页选择已登录的抖音账号。");
   const rawCursor = request.page.direction === "refresh" ? "" : str(request.page.cursor);
   const [offsetText, searchId] = rawCursor.split("|");
   const offset = Math.max(0, parseInt(offsetText || "0", 10) || 0);
@@ -428,45 +438,35 @@ async function searchPage(request: SearchPageRequestV1, context: PluginInvocatio
     version_code: "170400", version_name: "17.4.0", pc_search_top_1_params: pcTop,
     ...(webid ? { webid } : {}), ...(searchId ? { search_id: searchId } : {}),
   };
+  const diag: string[] = [];
   if (request.tabId === "users") {
     const attempts = [
       { path: "/aweme/v1/web/discover/search/", params: { ...userBase } },
       { path: "/aweme/v1/web/general/search/single/", params: { ...userBase } },
     ];
-    let lastError: unknown;
     for (const attempt of attempts) {
       try {
         const data = await apiGet(attempt.path, attempt.params, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=user`);
         const users = collectSearchUsers(data);
-        if (!users.length) {
-          const msg = str(data?.status_msg || data?.message);
-          const code = data?.status_code ?? 0;
-          if (msg || (numeric(code) ?? 0) !== 0) throw new Error(`抖音用户搜索失败：${msg || code}`);
-        }
         if (users.length) {
           const hasMore = data.has_more === 1 && users.length > 0;
           const sid = str(asObj(data.log_pb)?.impr_id);
           return { items: users, olderCursor: hasMore ? `${offset + users.length}|${sid}` : undefined, endReached: !hasMore };
         }
-      } catch (e) { lastError = e; }
+        diag.push(`${attempt.path} code=${str(data?.status_code)} msg=${str(data?.status_msg || data?.message)} keys=${Object.keys(data || {}).join(",")} dataLen=${arr(data?.data).length} userLen=${arr(data?.user_list).length}`);
+      } catch (e) { diag.push(`${attempt.path} error=${String(e).slice(0, 160)}`); }
     }
-    if (lastError) throw lastError;
-    return { items: [], endReached: true };
+    return diagnosticPost(`抖音用户搜索无结果。Cookie数=${cookies.length}，含msToken=${cookieValue(cookies, "msToken").length}。
+${diag.join("\n")}`);
   }
   const attempts = [
     { path: "/aweme/v1/web/search/item/", params: { ...videoBase } },
     { path: "/aweme/v1/web/general/search/single/", params: { ...generalBase } },
   ];
-  let lastError: unknown;
   for (const attempt of attempts) {
     try {
       const data = await apiGet(attempt.path, attempt.params, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=video`);
       const posts = collectSearchPosts(data);
-      if (!posts.length) {
-        const msg = str(data?.status_msg || data?.message);
-        const code = data?.status_code ?? 0;
-        if (msg || (numeric(code) ?? 0) !== 0) throw new Error(`抖音视频搜索失败：${msg || code}`);
-      }
       if (posts.length) {
         const hasMore = data.has_more === 1 && posts.length > 0;
         const sid = str(asObj(data.log_pb)?.impr_id);
@@ -475,10 +475,12 @@ async function searchPage(request: SearchPageRequestV1, context: PluginInvocatio
           olderCursor: hasMore ? `${offset + posts.length}|${sid}` : undefined, endReached: !hasMore,
         };
       }
-    } catch (e) { lastError = e; }
+      const first = arr(data?.data)[0];
+      diag.push(`${attempt.path} code=${str(data?.status_code)} msg=${str(data?.status_msg || data?.message)} keys=${Object.keys(data || {}).join(",")} dataLen=${arr(data?.data).length} firstKeys=${first ? Object.keys(first).slice(0, 8).join(",") : "-"}`);
+    } catch (e) { diag.push(`${attempt.path} error=${String(e).slice(0, 160)}`); }
   }
-  if (lastError) throw lastError;
-  return { items: [], endReached: true };
+  return diagnosticPost(`抖音视频搜索无结果。Cookie数=${cookies.length}，含msToken=${cookieValue(cookies, "msToken").length}。
+${diag.join("\n")}`);
 }
 
 defineFlareSocialPlugin({

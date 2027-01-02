@@ -3632,6 +3632,16 @@
       repostsCount: numeric(aweme.statistics?.share_count)
     };
   }
+  function diagnosticPost(message) {
+    const post = {
+      key: { id: `diag-${Date.now()}`, host: HOST },
+      author: { key: { id: "douyin-search-diagnostic", host: HOST }, handle: "douyin", displayName: "\u6296\u97F3\u641C\u7D22\u8BCA\u65AD" },
+      createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+      content: { format: "plain", value: message.slice(0, 1200) },
+      url: `${ORIGIN}/`
+    };
+    return { items: [{ type: "post", post }], endReached: true };
+  }
   async function fetchAuthorPosts(user, cookies) {
     try {
       const data = await apiGet("/aweme/v1/web/aweme/post/", { sec_user_id: user.secUid, max_cursor: 0, count: 3, locate_query: "false" }, cookies);
@@ -3874,7 +3884,7 @@
     const cookies = (await readSession(context)).cookies;
     const keyword = str(request.query).trim();
     if (!keyword) return { items: [], endReached: true };
-    if (!cookies.length) fail("AuthenticationRequired", "error.sessionExpired", "\u6296\u97F3\u641C\u7D22\u9700\u8981\u767B\u5F55\u8D26\u53F7\uFF0C\u8BF7\u5728\u641C\u7D22\u9875\u5207\u6362\u5230\u5DF2\u767B\u5F55\u7684\u6296\u97F3\u8D26\u53F7\u6216\u91CD\u65B0\u767B\u5F55");
+    if (!cookies.length) return diagnosticPost("\u6296\u97F3\u641C\u7D22\u672A\u8BFB\u53D6\u5230\u767B\u5F55 Cookie\uFF0C\u8BF7\u5728\u641C\u7D22\u9875\u9009\u62E9\u5DF2\u767B\u5F55\u7684\u6296\u97F3\u8D26\u53F7\u3002");
     const rawCursor = request.page.direction === "refresh" ? "" : str(request.page.cursor);
     const [offsetText, searchId] = rawCursor.split("|");
     const offset = Math.max(0, parseInt(offsetText || "0", 10) || 0);
@@ -3923,47 +3933,37 @@
       ...webid ? { webid } : {},
       ...searchId ? { search_id: searchId } : {}
     };
+    const diag = [];
     if (request.tabId === "users") {
       const attempts2 = [
         { path: "/aweme/v1/web/discover/search/", params: { ...userBase } },
         { path: "/aweme/v1/web/general/search/single/", params: { ...userBase } }
       ];
-      let lastError2;
       for (const attempt of attempts2) {
         try {
           const data = await apiGet(attempt.path, attempt.params, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=user`);
           const users = collectSearchUsers(data);
-          if (!users.length) {
-            const msg = str(data?.status_msg || data?.message);
-            const code = data?.status_code ?? 0;
-            if (msg || (numeric(code) ?? 0) !== 0) throw new Error(`\u6296\u97F3\u7528\u6237\u641C\u7D22\u5931\u8D25\uFF1A${msg || code}`);
-          }
           if (users.length) {
             const hasMore = data.has_more === 1 && users.length > 0;
             const sid = str(asObj(data.log_pb)?.impr_id);
             return { items: users, olderCursor: hasMore ? `${offset + users.length}|${sid}` : void 0, endReached: !hasMore };
           }
+          diag.push(`${attempt.path} code=${str(data?.status_code)} msg=${str(data?.status_msg || data?.message)} keys=${Object.keys(data || {}).join(",")} dataLen=${arr(data?.data).length} userLen=${arr(data?.user_list).length}`);
         } catch (e) {
-          lastError2 = e;
+          diag.push(`${attempt.path} error=${String(e).slice(0, 160)}`);
         }
       }
-      if (lastError2) throw lastError2;
-      return { items: [], endReached: true };
+      return diagnosticPost(`\u6296\u97F3\u7528\u6237\u641C\u7D22\u65E0\u7ED3\u679C\u3002Cookie\u6570=${cookies.length}\uFF0C\u542BmsToken=${cookieValue(cookies, "msToken").length}\u3002
+${diag.join("\n")}`);
     }
     const attempts = [
       { path: "/aweme/v1/web/search/item/", params: { ...videoBase } },
       { path: "/aweme/v1/web/general/search/single/", params: { ...generalBase } }
     ];
-    let lastError;
     for (const attempt of attempts) {
       try {
         const data = await apiGet(attempt.path, attempt.params, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=video`);
         const posts = collectSearchPosts(data);
-        if (!posts.length) {
-          const msg = str(data?.status_msg || data?.message);
-          const code = data?.status_code ?? 0;
-          if (msg || (numeric(code) ?? 0) !== 0) throw new Error(`\u6296\u97F3\u89C6\u9891\u641C\u7D22\u5931\u8D25\uFF1A${msg || code}`);
-        }
         if (posts.length) {
           const hasMore = data.has_more === 1 && posts.length > 0;
           const sid = str(asObj(data.log_pb)?.impr_id);
@@ -3973,12 +3973,14 @@
             endReached: !hasMore
           };
         }
+        const first = arr(data?.data)[0];
+        diag.push(`${attempt.path} code=${str(data?.status_code)} msg=${str(data?.status_msg || data?.message)} keys=${Object.keys(data || {}).join(",")} dataLen=${arr(data?.data).length} firstKeys=${first ? Object.keys(first).slice(0, 8).join(",") : "-"}`);
       } catch (e) {
-        lastError = e;
+        diag.push(`${attempt.path} error=${String(e).slice(0, 160)}`);
       }
     }
-    if (lastError) throw lastError;
-    return { items: [], endReached: true };
+    return diagnosticPost(`\u6296\u97F3\u89C6\u9891\u641C\u7D22\u65E0\u7ED3\u679C\u3002Cookie\u6570=${cookies.length}\uFF0C\u542BmsToken=${cookieValue(cookies, "msToken").length}\u3002
+${diag.join("\n")}`);
   }
   defineFlareSocialPlugin({
     login: {
