@@ -13,6 +13,14 @@ const CAPABILITIES = {
   "flare.datasource.search/v1": ["searchPage"],
 };
 const STORE = "douyinFollowing";
+const CACHE_STORE = "douyinTimelineCache";
+const CACHE_PREFIX = "a:";
+// 单个作者的缓存超过该时长视为过期，刷新时优先重拉最久没检查的作者。
+const AUTHOR_STALE_MS = 15 * 60 * 1000;
+// 单次刷新最多重拉的作者数，避免一次刷新把上百个作者全部请求一遍。
+const MAX_FETCH_PER_REFRESH = 40;
+const FETCH_CONCURRENCY = 8;
+const PER_AUTHOR_COUNT = 6;
 
 type Cookie = { name: string; value: string };
 type FollowUser = { id: string; secUid: string; name: string; avatar?: string };
@@ -236,34 +244,102 @@ function diagnosticPost(message: string): PageV1<TimelineItemV1 | ProfileV1> {
   return { items: [{ type: "post", post } as TimelineItemV1], endReached: true };
 }
 async function fetchAuthorPosts(user: FollowUser, cookies: Cookie[]): Promise<PostV1[]> {
-  try {
-    const data = await apiGet("/aweme/v1/web/aweme/post/", { sec_user_id: user.secUid, max_cursor: 0, count: 6, locate_query: "false" }, cookies);
-    return arr(data.aweme_list).map(mapPost).filter((p): p is PostV1 => Boolean(p));
-  } catch { return []; }
+  const data = await apiGet("/aweme/v1/web/aweme/post/", { sec_user_id: user.secUid, max_cursor: 0, count: PER_AUTHOR_COUNT, locate_query: "false" }, cookies);
+  return arr(data.aweme_list).map(mapPost).filter((p): p is PostV1 => Boolean(p));
 }
 
-async function fetchAllAuthorPosts(users: FollowUser[], cookies: Cookie[]): Promise<PostV1[]> {
-  const posts: PostV1[] = [];
-  const seen = new Set<string>();
-  // 并发 8 路扫描全部关注对象，保证关注数超过一屏时也不会漏刷任何作者的新作品。
-  for (let i = 0; i < users.length; i += 8) {
-    const chunk = users.slice(i, i + 8);
-    const results = await Promise.all(chunk.map((user) => fetchAuthorPosts(user, cookies).catch(() => [] as PostV1[])));
-    for (const list of results) {
-      for (const post of list) {
-        if (seen.has(post.key.id)) continue;
-        seen.add(post.key.id);
-        posts.push(post);
-      }
+type AuthorPostCache = { posts: PostV1[]; fetchedAt: number };
+
+async function readPostCache(): Promise<Record<string, AuthorPostCache>> {
+  const out: Record<string, AuthorPostCache> = {};
+  if (!flare.storage?.open) return out;
+  try {
+    const snap = await flare.storage.open(CACHE_STORE).read();
+    for (const [key, value] of Object.entries(snap.values || {})) {
+      if (!key.startsWith(CACHE_PREFIX)) continue;
+      const entry = asObj(value); if (!entry) continue;
+      out[key.slice(CACHE_PREFIX.length)] = {
+        posts: arr(entry.posts).map(asObj).filter(Boolean) as unknown as PostV1[],
+        fetchedAt: numeric(entry.fetchedAt) || 0,
+      };
     }
-  }
-  posts.sort((a, b) => {
+  } catch { /* ignore */ }
+  return out;
+}
+async function writePostCache(update: Record<string, AuthorPostCache>, gone: string[]): Promise<void> {
+  if (!flare.storage?.open) return;
+  if (!Object.keys(update).length && !gone.length) return;
+  try {
+    const set: Record<string, JsonValue> = {};
+    for (const [sec, entry] of Object.entries(update)) set[CACHE_PREFIX + sec] = entry as unknown as JsonValue;
+    const remove = gone.map((sec) => CACHE_PREFIX + sec);
+    await flare.storage.open(CACHE_STORE).write(remove.length ? { set, remove } : { set });
+  } catch { /* 配额或写失败时放弃缓存，不影响本次时间线 */ }
+}
+
+function sortPostsDesc(posts: PostV1[]): PostV1[] {
+  return posts.slice().sort((a, b) => {
     const diff = Date.parse(b.createdAt) - Date.parse(a.createdAt);
     if (diff !== 0) return diff;
     return a.key.id < b.key.id ? 1 : a.key.id > b.key.id ? -1 : 0;
   });
-  return posts;
 }
+function mergeCachedPosts(users: FollowUser[], cache: Record<string, AuthorPostCache>): PostV1[] {
+  const posts: PostV1[] = [];
+  const seen = new Set<string>();
+  for (const user of users) {
+    const entry = cache[user.secUid];
+    if (!entry) continue;
+    for (const post of entry.posts) {
+      if (!post?.key?.id || seen.has(post.key.id)) continue;
+      seen.add(post.key.id);
+      posts.push(post);
+    }
+  }
+  return sortPostsDesc(posts);
+}
+
+// 增量刷新：按每个作者上次抓取时间挑选最久未检查的对象，只重拉这些作者，其余直接复用缓存。
+// 冷启动（缓存为空）时全量扫描一次，保证首次进入就能看到完整关注时间线。
+async function refreshPostPool(users: FollowUser[], cookies: Cookie[]): Promise<PostV1[]> {
+  const cache = await readPostCache();
+  const now = Date.now();
+  const followed = new Set(users.map((u) => u.secUid));
+  const gone = Object.keys(cache).filter((sec) => !followed.has(sec));
+  for (const sec of gone) delete cache[sec];
+
+  const cold = Object.keys(cache).length === 0;
+  let picked: FollowUser[];
+  if (cold) {
+    picked = users;
+  } else {
+    const due = users.filter((u) => {
+      const entry = cache[u.secUid];
+      return !entry || now - entry.fetchedAt > AUTHOR_STALE_MS;
+    });
+    due.sort((a, b) => (cache[a.secUid]?.fetchedAt || 0) - (cache[b.secUid]?.fetchedAt || 0));
+    picked = due.slice(0, MAX_FETCH_PER_REFRESH);
+  }
+
+  const update: Record<string, AuthorPostCache> = {};
+  for (let i = 0; i < picked.length; i += FETCH_CONCURRENCY) {
+    const chunk = picked.slice(i, i + FETCH_CONCURRENCY);
+    const results = await Promise.all(chunk.map(async (user) => {
+      try { return { user, posts: await fetchAuthorPosts(user, cookies) }; }
+      catch { return { user, posts: undefined as PostV1[] | undefined }; }
+    }));
+    for (const r of results) {
+      if (!r.posts) continue; // 请求失败保留旧缓存，不写空数据
+      const entry: AuthorPostCache = { posts: r.posts, fetchedAt: Date.now() };
+      cache[r.user.secUid] = entry;
+      update[r.user.secUid] = entry;
+    }
+  }
+  await writePostCache(update, gone);
+  return mergeCachedPosts(users, cache);
+}
+
+let poolMemo: { owner: string; at: number; posts: PostV1[] } | undefined;
 
 async function timelinePage(page: PageRequestV1, context: PluginInvocationContextV1): Promise<PageV1<TimelineItemV1>> {
   const owner = context.accountId || "local";
@@ -287,8 +363,20 @@ async function timelinePage(page: PageRequestV1, context: PluginInvocationContex
     } catch { /* keep cached list */ }
   }
   if (!users.length) return { items: [], endReached: true };
-  // 刷新时扫描全部关注对象再按时间排序，翻页用「时间+作品ID」游标做无状态分页。
-  const all = await fetchAllAuthorPosts(users, cookies);
+
+  let all: PostV1[];
+  if (page.direction === "older" && poolMemo && poolMemo.owner === owner) {
+    // 翻页只读内存里的同一份快照，不再重复联网/读存储。
+    all = poolMemo.posts;
+  } else if (page.direction === "older") {
+    all = mergeCachedPosts(users, await readPostCache());
+    if (!all.length) all = await refreshPostPool(users, cookies);
+    poolMemo = { owner, at: Date.now(), posts: all };
+  } else {
+    all = await refreshPostPool(users, cookies);
+    poolMemo = { owner, at: Date.now(), posts: all };
+  }
+
   let rest = all;
   if (page.direction === "older") {
     const cursor = String(page.cursor || "");

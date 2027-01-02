@@ -3379,6 +3379,12 @@
     "flare.datasource.search/v1": ["searchPage"]
   };
   var STORE = "douyinFollowing";
+  var CACHE_STORE = "douyinTimelineCache";
+  var CACHE_PREFIX = "a:";
+  var AUTHOR_STALE_MS = 15 * 60 * 1e3;
+  var MAX_FETCH_PER_REFRESH = 40;
+  var FETCH_CONCURRENCY = 8;
+  var PER_AUTHOR_COUNT = 6;
   function fail(code, key, message) {
     throw flare.error({ code, message: { key, value: message } });
   }
@@ -3680,34 +3686,98 @@
     return { items: [{ type: "post", post }], endReached: true };
   }
   async function fetchAuthorPosts(user, cookies) {
+    const data = await apiGet("/aweme/v1/web/aweme/post/", { sec_user_id: user.secUid, max_cursor: 0, count: PER_AUTHOR_COUNT, locate_query: "false" }, cookies);
+    return arr(data.aweme_list).map(mapPost).filter((p) => Boolean(p));
+  }
+  async function readPostCache() {
+    const out = {};
+    if (!flare.storage?.open) return out;
     try {
-      const data = await apiGet("/aweme/v1/web/aweme/post/", { sec_user_id: user.secUid, max_cursor: 0, count: 6, locate_query: "false" }, cookies);
-      return arr(data.aweme_list).map(mapPost).filter((p) => Boolean(p));
+      const snap = await flare.storage.open(CACHE_STORE).read();
+      for (const [key, value] of Object.entries(snap.values || {})) {
+        if (!key.startsWith(CACHE_PREFIX)) continue;
+        const entry = asObj(value);
+        if (!entry) continue;
+        out[key.slice(CACHE_PREFIX.length)] = {
+          posts: arr(entry.posts).map(asObj).filter(Boolean),
+          fetchedAt: numeric(entry.fetchedAt) || 0
+        };
+      }
     } catch {
-      return [];
+    }
+    return out;
+  }
+  async function writePostCache(update, gone) {
+    if (!flare.storage?.open) return;
+    if (!Object.keys(update).length && !gone.length) return;
+    try {
+      const set = {};
+      for (const [sec, entry] of Object.entries(update)) set[CACHE_PREFIX + sec] = entry;
+      const remove = gone.map((sec) => CACHE_PREFIX + sec);
+      await flare.storage.open(CACHE_STORE).write(remove.length ? { set, remove } : { set });
+    } catch {
     }
   }
-  async function fetchAllAuthorPosts(users, cookies) {
-    const posts = [];
-    const seen = /* @__PURE__ */ new Set();
-    for (let i = 0; i < users.length; i += 8) {
-      const chunk = users.slice(i, i + 8);
-      const results = await Promise.all(chunk.map((user) => fetchAuthorPosts(user, cookies).catch(() => [])));
-      for (const list of results) {
-        for (const post of list) {
-          if (seen.has(post.key.id)) continue;
-          seen.add(post.key.id);
-          posts.push(post);
-        }
-      }
-    }
-    posts.sort((a, b) => {
+  function sortPostsDesc(posts) {
+    return posts.slice().sort((a, b) => {
       const diff = Date.parse(b.createdAt) - Date.parse(a.createdAt);
       if (diff !== 0) return diff;
       return a.key.id < b.key.id ? 1 : a.key.id > b.key.id ? -1 : 0;
     });
-    return posts;
   }
+  function mergeCachedPosts(users, cache) {
+    const posts = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const user of users) {
+      const entry = cache[user.secUid];
+      if (!entry) continue;
+      for (const post of entry.posts) {
+        if (!post?.key?.id || seen.has(post.key.id)) continue;
+        seen.add(post.key.id);
+        posts.push(post);
+      }
+    }
+    return sortPostsDesc(posts);
+  }
+  async function refreshPostPool(users, cookies) {
+    const cache = await readPostCache();
+    const now = Date.now();
+    const followed = new Set(users.map((u) => u.secUid));
+    const gone = Object.keys(cache).filter((sec) => !followed.has(sec));
+    for (const sec of gone) delete cache[sec];
+    const cold = Object.keys(cache).length === 0;
+    let picked;
+    if (cold) {
+      picked = users;
+    } else {
+      const due = users.filter((u) => {
+        const entry = cache[u.secUid];
+        return !entry || now - entry.fetchedAt > AUTHOR_STALE_MS;
+      });
+      due.sort((a, b) => (cache[a.secUid]?.fetchedAt || 0) - (cache[b.secUid]?.fetchedAt || 0));
+      picked = due.slice(0, MAX_FETCH_PER_REFRESH);
+    }
+    const update = {};
+    for (let i = 0; i < picked.length; i += FETCH_CONCURRENCY) {
+      const chunk = picked.slice(i, i + FETCH_CONCURRENCY);
+      const results = await Promise.all(chunk.map(async (user) => {
+        try {
+          return { user, posts: await fetchAuthorPosts(user, cookies) };
+        } catch {
+          return { user, posts: void 0 };
+        }
+      }));
+      for (const r of results) {
+        if (!r.posts) continue;
+        const entry = { posts: r.posts, fetchedAt: Date.now() };
+        cache[r.user.secUid] = entry;
+        update[r.user.secUid] = entry;
+      }
+    }
+    await writePostCache(update, gone);
+    return mergeCachedPosts(users, cache);
+  }
+  var poolMemo;
   async function timelinePage(page, context) {
     const owner = context.accountId || "local";
     const cookies = (await readSession(context)).cookies;
@@ -3730,7 +3800,17 @@
       }
     }
     if (!users.length) return { items: [], endReached: true };
-    const all = await fetchAllAuthorPosts(users, cookies);
+    let all;
+    if (page.direction === "older" && poolMemo && poolMemo.owner === owner) {
+      all = poolMemo.posts;
+    } else if (page.direction === "older") {
+      all = mergeCachedPosts(users, await readPostCache());
+      if (!all.length) all = await refreshPostPool(users, cookies);
+      poolMemo = { owner, at: Date.now(), posts: all };
+    } else {
+      all = await refreshPostPool(users, cookies);
+      poolMemo = { owner, at: Date.now(), posts: all };
+    }
     let rest = all;
     if (page.direction === "older") {
       const cursor = String(page.cursor || "");
