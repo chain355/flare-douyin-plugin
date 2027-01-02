@@ -3392,7 +3392,18 @@
   var PER_AUTHOR_COUNT = 6;
   var LOGIN_COOKIE_WAIT_MS = 12e3;
   function fail(code, key, message) {
-    throw flare.error({ code, message: { key, value: message } });
+    const text = str(message).trim() || key || "Plugin error";
+    throw flare.error({ code, message: { value: text.slice(0, 1e3) } });
+  }
+  function guarded(fn) {
+    return async (...args) => {
+      try {
+        return await fn(...args);
+      } catch (e) {
+        if (e && e.__flarePluginErrorV1 !== void 0) throw e;
+        fail("Remote", "error.unexpected", `\u6296\u97F3\u63D2\u4EF6\u5185\u90E8\u9519\u8BEF\uFF1A${String(e?.message || e).slice(0, 300)}`);
+      }
+    };
   }
   function asObj(v) {
     return typeof v === "object" && v !== null && !Array.isArray(v) ? v : void 0;
@@ -4102,9 +4113,9 @@
     const users = await readFollowing(owner);
     const exists = users.some((u) => u.id === key.id || u.secUid === key.id);
     if (request.action === "Follow") {
-      if (!exists) await saveFollowing(owner, [...users, { id: key.id, secUid: key.id, name: key.id }], Date.now());
+      if (!exists) await saveFollowing(owner, [...users, { id: key.id, secUid: key.id, name: key.id }], Date.now()).catch(() => void 0);
     } else if (exists) {
-      await saveFollowing(owner, users.filter((u) => u.id !== key.id && u.secUid !== key.id), Date.now());
+      await saveFollowing(owner, users.filter((u) => u.id !== key.id && u.secUid !== key.id), Date.now()).catch(() => void 0);
     }
     return { type: "updatedRelation", relation: { profileKey: key, following: request.action === "Follow" } };
   }
@@ -4331,10 +4342,8 @@
   defineFlareSocialPlugin({
     login: {
       browser: {
-        begin() {
-          return { type: "webCookie", startUrl: ORIGIN + "/" };
-        },
-        async check(request, context) {
+        begin: guarded(() => ({ type: "webCookie", startUrl: ORIGIN + "/" })),
+        check: guarded(async (request, context) => {
           const pending = asObj(request.pendingPayload) || {};
           try {
             const probe = context.origin + "/";
@@ -4368,45 +4377,27 @@
             if (fails >= 3) fail("Remote", "error.login", `\u6296\u97F3\u767B\u5F55\u68C0\u67E5\u5931\u8D25\uFF08\u7B2C${fails}\u6B21\uFF09\uFF1A${message}`);
             return { type: "pending", pendingPayload: { ...pending, fails, lastErr: message } };
           }
-        }
+        })
       }
     },
     capabilities: {
-      accountCapabilities: { negotiate: () => ({ capabilities: CAPABILITIES }) },
-      timeline: { async page({ page }, context) {
-        return timelinePage(page, context);
-      } },
+      accountCapabilities: { negotiate: guarded(() => ({ capabilities: CAPABILITIES })) },
+      timeline: { page: guarded(({ page }, context) => timelinePage(page, context)) },
       profile: {
-        async byId(request, context) {
-          return resolveProfile(request.key.id, context);
-        },
-        async byHandle(request, context) {
-          return resolveProfile(request.handle, context);
-        },
-        async timeline(request, context) {
-          return profileTimelinePage(request, context);
-        }
+        byId: guarded((request, context) => resolveProfile(request.key.id, context)),
+        byHandle: guarded((request, context) => resolveProfile(request.handle, context)),
+        timeline: guarded((request, context) => profileTimelinePage(request, context))
       },
       post: {
-        async detail(request, context) {
-          return postDetailPage(request.key.id, context);
-        },
-        async context(request, context) {
-          return postContextPage(request.key.id, request.page, context);
-        }
+        detail: guarded((request, context) => postDetailPage(request.key.id, context)),
+        context: guarded((request, context) => postContextPage(request.key.id, request.page, context))
       },
       relation: {
-        async state(request, context) {
-          return relationState(request.key, context);
-        },
-        async mutate(request, context) {
-          return relationMutate(request, context);
-        }
+        state: guarded((request, context) => relationState(request.key, context)),
+        mutate: guarded((request, context) => relationMutate(request, context))
       },
       search: {
-        async searchPage(request, context) {
-          return searchPage(request, context);
-        }
+        searchPage: guarded((request, context) => searchPage(request, context))
       }
     }
   });

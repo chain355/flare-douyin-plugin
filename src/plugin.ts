@@ -38,7 +38,21 @@ type Cookie = { name: string; value: string };
 type FollowUser = { id: string; secUid: string; name: string; avatar?: string };
 
 function fail(code: string, key: string, message: string): never {
-  throw flare.error({ code: code as any, message: { key, value: message } } as any);
+  // Flare 的 WireTextV1 校验要求 message 里 key 与 value 只能出现一个（key 形式还必须带 fallback）；
+  // 同时带 key+value 会被校验拒绝，而校验失败在插件运行时里算 fatal（60 秒内 3 次就暂停整个插件）。
+  // 所以这里只传纯文本 value，key 只作为空消息时的兜底。
+  const text = str(message).trim() || key || "Plugin error";
+  throw flare.error({ code: code as any, message: { value: text.slice(0, 1000) } } as any);
+}
+// 所有对外入口统一兜底：插件方法里抛出的普通 JS 异常会被运行时判 fatal（累计 3 次暂停插件），
+// 统一转成带错误码的插件错误（PluginCallException，不计数也不销毁运行时）。
+function guarded<A extends any[], R>(fn: (...args: A) => Promise<R> | R): (...args: A) => Promise<R> {
+  return async (...args: A): Promise<R> => {
+    try { return await fn(...args); } catch (e: any) {
+      if (e && e.__flarePluginErrorV1 !== undefined) throw e;
+      fail("Remote", "error.unexpected", `抖音插件内部错误：${String(e?.message || e).slice(0, 300)}`);
+    }
+  };
 }
 function asObj(v: unknown): Record<string, any> | undefined {
   return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, any>) : undefined;
@@ -671,9 +685,9 @@ async function relationMutate(request: MutationRequestV1, context: PluginInvocat
   const users = await readFollowing(owner);
   const exists = users.some((u) => u.id === key.id || u.secUid === key.id);
   if (request.action === "Follow") {
-    if (!exists) await saveFollowing(owner, [...users, { id: key.id, secUid: key.id, name: key.id }], Date.now());
+    if (!exists) await saveFollowing(owner, [...users, { id: key.id, secUid: key.id, name: key.id }], Date.now()).catch(() => undefined);
   } else if (exists) {
-    await saveFollowing(owner, users.filter((u) => u.id !== key.id && u.secUid !== key.id), Date.now());
+    await saveFollowing(owner, users.filter((u) => u.id !== key.id && u.secUid !== key.id), Date.now()).catch(() => undefined);
   }
   return { type: "updatedRelation", relation: { profileKey: key, following: request.action === "Follow" } };
 }
@@ -884,8 +898,8 @@ async function searchPage(request: SearchPageRequestV1, context: PluginInvocatio
 defineFlareSocialPlugin({
   login: {
     browser: {
-      begin() { return { type: "webCookie", startUrl: ORIGIN + "/" }; },
-      async check(request, context) {
+      begin: guarded(() => ({ type: "webCookie", startUrl: ORIGIN + "/" })),
+      check: guarded(async (request, context) => {
         const pending = asObj(request.pendingPayload) || {};
         try {
           const probe = context.origin + "/";
@@ -925,27 +939,27 @@ defineFlareSocialPlugin({
           if (fails >= 3) fail("Remote", "error.login", `抖音登录检查失败（第${fails}次）：${message}`);
           return { type: "pending", pendingPayload: { ...pending, fails, lastErr: message } as unknown as JsonValue };
         }
-      },
+      }),
     },
   },
   capabilities: {
-    accountCapabilities: { negotiate: () => ({ capabilities: CAPABILITIES }) },
-    timeline: { async page({ page }, context) { return timelinePage(page, context); } },
+    accountCapabilities: { negotiate: guarded(() => ({ capabilities: CAPABILITIES })) },
+    timeline: { page: guarded(({ page }, context) => timelinePage(page, context)) },
     profile: {
-      async byId(request, context) { return resolveProfile(request.key.id, context); },
-      async byHandle(request, context) { return resolveProfile(request.handle, context); },
-      async timeline(request, context) { return profileTimelinePage(request, context); },
+      byId: guarded((request, context) => resolveProfile(request.key.id, context)),
+      byHandle: guarded((request, context) => resolveProfile(request.handle, context)),
+      timeline: guarded((request, context) => profileTimelinePage(request, context)),
     },
     post: {
-      async detail(request, context) { return postDetailPage(request.key.id, context); },
-      async context(request, context) { return postContextPage(request.key.id, request.page, context); },
+      detail: guarded((request, context) => postDetailPage(request.key.id, context)),
+      context: guarded((request, context) => postContextPage(request.key.id, request.page, context)),
     },
     relation: {
-      async state(request, context) { return relationState(request.key, context); },
-      async mutate(request, context) { return relationMutate(request, context); },
+      state: guarded((request, context) => relationState(request.key, context)),
+      mutate: guarded((request, context) => relationMutate(request, context)),
     },
     search: {
-      async searchPage(request, context) { return searchPage(request, context); },
+      searchPage: guarded((request, context) => searchPage(request, context)),
     },
   },
 });
