@@ -3837,37 +3837,73 @@
     const cookies = (await readSession(context)).cookies;
     const keyword = str(request.query).trim();
     if (!keyword) return { items: [], endReached: true };
-    const offset = request.page.direction === "refresh" ? 0 : Math.max(0, parseInt(str(request.page.cursor) || "0", 10) || 0);
+    const rawCursor = request.page.direction === "refresh" ? "" : str(request.page.cursor);
+    const [offsetText, searchId] = rawCursor.split("|");
+    const offset = Math.max(0, parseInt(offsetText || "0", 10) || 0);
     const webid = searchWebId(cookies);
-    const common = {
+    const pcTop = '{"enable_ai_search_top_1":1}';
+    const videoBase = {
+      search_channel: "aweme_video_web",
+      enable_history: 1,
       keyword,
-      search_source: "normal_search",
+      search_source: "switch_tab",
       query_correct_type: 1,
       is_filter_search: 0,
-      sort_type: 0,
-      publish_time: 0,
       from_group_id: "",
-      enable_history: 1,
-      need_filter_settings: 1,
-      version_code: 190600,
-      version_name: "19.6.0",
-      ...webid ? { webid } : {}
+      disable_rs: 0,
+      offset,
+      count: 20,
+      need_filter_settings: 0,
+      list_type: "single",
+      version_code: "170400",
+      version_name: "17.4.0",
+      pc_search_top_1_params: pcTop,
+      ...webid ? { webid } : {},
+      ...searchId ? { search_id: searchId } : {}
+    };
+    const generalBase = {
+      ...videoBase,
+      search_channel: "aweme_general",
+      version_code: "190600",
+      version_name: "19.6.0"
+    };
+    const userBase = {
+      search_channel: "aweme_user_web",
+      keyword,
+      search_source: "switch_tab",
+      query_correct_type: 1,
+      is_filter_search: 0,
+      from_group_id: "",
+      disable_rs: 0,
+      offset,
+      count: 20,
+      need_filter_settings: 0,
+      list_type: "single",
+      version_code: "170400",
+      version_name: "17.4.0",
+      pc_search_top_1_params: pcTop,
+      ...webid ? { webid } : {},
+      ...searchId ? { search_id: searchId } : {}
     };
     if (request.tabId === "users") {
       const attempts2 = [
-        { path: "/aweme/v1/web/discover/search/", params: { ...common, search_channel: "aweme_user_web", type: 1, offset, count: 18 } },
-        { path: "/aweme/v1/web/general/search/single/", params: { ...common, search_channel: "aweme_user_web", offset, count: 18 } }
+        { path: "/aweme/v1/web/discover/search/", params: { ...userBase } },
+        { path: "/aweme/v1/web/general/search/single/", params: { ...userBase } }
       ];
       let lastError2;
       for (const attempt of attempts2) {
         try {
           const data = await apiGet(attempt.path, attempt.params, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=user`);
           const users = collectSearchUsers(data);
-          const code = data?.status_code ?? 0;
-          if ((numeric(code) ?? 0) > 0 && !users.length) throw new Error(`\u6296\u97F3\u641C\u7D22\u63A5\u53E3\u8FD4\u56DE\u9519\u8BEF\uFF1A${str(data?.status_msg || code)}`);
+          if (!users.length) {
+            const msg = str(data?.status_msg || data?.message);
+            const code = data?.status_code ?? 0;
+            if (msg || (numeric(code) ?? 0) !== 0) throw new Error(`\u6296\u97F3\u7528\u6237\u641C\u7D22\u5931\u8D25\uFF1A${msg || code}`);
+          }
           if (users.length) {
             const hasMore = data.has_more === 1 && users.length > 0;
-            return { items: users, olderCursor: hasMore ? String(offset + users.length) : void 0, endReached: !hasMore };
+            const sid = str(asObj(data.log_pb)?.impr_id);
+            return { items: users, olderCursor: hasMore ? `${offset + users.length}|${sid}` : void 0, endReached: !hasMore };
           }
         } catch (e) {
           lastError2 = e;
@@ -3877,23 +3913,25 @@
       return { items: [], endReached: true };
     }
     const attempts = [
-      { path: "/aweme/v1/web/search/item/", params: { ...common, search_channel: "aweme_video_web", offset, count: 20 } },
-      { path: "/aweme/v1/web/search/item/", params: { ...common, search_channel: "aweme_general", offset, count: 20 } },
-      { path: "/aweme/v1/web/general/search/single/", params: { ...common, search_channel: "aweme_general", offset, count: 20 } },
-      { path: "/aweme/v1/web/general/search/single/", params: { ...common, search_channel: "aweme_video_web", offset, count: 20 } }
+      { path: "/aweme/v1/web/search/item/", params: { ...videoBase } },
+      { path: "/aweme/v1/web/general/search/single/", params: { ...generalBase } }
     ];
     let lastError;
     for (const attempt of attempts) {
       try {
         const data = await apiGet(attempt.path, attempt.params, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=video`);
         const posts = collectSearchPosts(data);
-        const code = data?.status_code ?? 0;
-        if ((numeric(code) ?? 0) > 0 && !posts.length) throw new Error(`\u6296\u97F3\u641C\u7D22\u63A5\u53E3\u8FD4\u56DE\u9519\u8BEF\uFF1A${str(data?.status_msg || code)}`);
+        if (!posts.length) {
+          const msg = str(data?.status_msg || data?.message);
+          const code = data?.status_code ?? 0;
+          if (msg || (numeric(code) ?? 0) !== 0) throw new Error(`\u6296\u97F3\u89C6\u9891\u641C\u7D22\u5931\u8D25\uFF1A${msg || code}`);
+        }
         if (posts.length) {
           const hasMore = data.has_more === 1 && posts.length > 0;
+          const sid = str(asObj(data.log_pb)?.impr_id);
           return {
             items: posts.map((post) => ({ type: "post", post })),
-            olderCursor: hasMore ? String(offset + posts.length) : void 0,
+            olderCursor: hasMore ? `${offset + posts.length}|${sid}` : void 0,
             endReached: !hasMore
           };
         }

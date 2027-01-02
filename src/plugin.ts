@@ -400,52 +400,73 @@ async function searchPage(request: SearchPageRequestV1, context: PluginInvocatio
   const cookies = (await readSession(context)).cookies;
   const keyword = str(request.query).trim();
   if (!keyword) return { items: [], endReached: true };
-  const offset = request.page.direction === "refresh" ? 0 : Math.max(0, parseInt(str(request.page.cursor) || "0", 10) || 0);
+  const rawCursor = request.page.direction === "refresh" ? "" : str(request.page.cursor);
+  const [offsetText, searchId] = rawCursor.split("|");
+  const offset = Math.max(0, parseInt(offsetText || "0", 10) || 0);
   const webid = searchWebId(cookies);
-  const common = {
-    keyword, search_source: "normal_search", query_correct_type: 1, is_filter_search: 0,
-    sort_type: 0, publish_time: 0, from_group_id: "", enable_history: 1, need_filter_settings: 1,
-    version_code: 190600, version_name: "19.6.0", ...(webid ? { webid } : {}),
+  const pcTop = '{"enable_ai_search_top_1":1}';
+  const videoBase: Record<string, string | number> = {
+    search_channel: "aweme_video_web", enable_history: 1, keyword, search_source: "switch_tab",
+    query_correct_type: 1, is_filter_search: 0, from_group_id: "", disable_rs: 0,
+    offset, count: 20, need_filter_settings: 0, list_type: "single",
+    version_code: "170400", version_name: "17.4.0", pc_search_top_1_params: pcTop,
+    ...(webid ? { webid } : {}), ...(searchId ? { search_id: searchId } : {}),
+  };
+  const generalBase: Record<string, string | number> = {
+    ...videoBase, search_channel: "aweme_general", version_code: "190600", version_name: "19.6.0",
+  };
+  const userBase: Record<string, string | number> = {
+    search_channel: "aweme_user_web", keyword, search_source: "switch_tab",
+    query_correct_type: 1, is_filter_search: 0, from_group_id: "", disable_rs: 0,
+    offset, count: 20, need_filter_settings: 0, list_type: "single",
+    version_code: "170400", version_name: "17.4.0", pc_search_top_1_params: pcTop,
+    ...(webid ? { webid } : {}), ...(searchId ? { search_id: searchId } : {}),
   };
   if (request.tabId === "users") {
     const attempts = [
-      { path: "/aweme/v1/web/discover/search/", params: { ...common, search_channel: "aweme_user_web", type: 1, offset, count: 18 } },
-      { path: "/aweme/v1/web/general/search/single/", params: { ...common, search_channel: "aweme_user_web", offset, count: 18 } },
+      { path: "/aweme/v1/web/discover/search/", params: { ...userBase } },
+      { path: "/aweme/v1/web/general/search/single/", params: { ...userBase } },
     ];
     let lastError: unknown;
     for (const attempt of attempts) {
       try {
         const data = await apiGet(attempt.path, attempt.params, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=user`);
         const users = collectSearchUsers(data);
-        const code = data?.status_code ?? 0;
-        if ((numeric(code) ?? 0) > 0 && !users.length) throw new Error(`抖音搜索接口返回错误：${str(data?.status_msg || code)}`);
+        if (!users.length) {
+          const msg = str(data?.status_msg || data?.message);
+          const code = data?.status_code ?? 0;
+          if (msg || (numeric(code) ?? 0) !== 0) throw new Error(`抖音用户搜索失败：${msg || code}`);
+        }
         if (users.length) {
           const hasMore = data.has_more === 1 && users.length > 0;
-          return { items: users, olderCursor: hasMore ? String(offset + users.length) : undefined, endReached: !hasMore };
+          const sid = str(asObj(data.log_pb)?.impr_id);
+          return { items: users, olderCursor: hasMore ? `${offset + users.length}|${sid}` : undefined, endReached: !hasMore };
         }
       } catch (e) { lastError = e; }
     }
-    if (lastError) throw lastError; // 全部接口都请求失败时把错误暴露给宿主，不再静默伪装成空结果
+    if (lastError) throw lastError;
     return { items: [], endReached: true };
   }
   const attempts = [
-    { path: "/aweme/v1/web/search/item/", params: { ...common, search_channel: "aweme_video_web", offset, count: 20 } },
-    { path: "/aweme/v1/web/search/item/", params: { ...common, search_channel: "aweme_general", offset, count: 20 } },
-    { path: "/aweme/v1/web/general/search/single/", params: { ...common, search_channel: "aweme_general", offset, count: 20 } },
-    { path: "/aweme/v1/web/general/search/single/", params: { ...common, search_channel: "aweme_video_web", offset, count: 20 } },
+    { path: "/aweme/v1/web/search/item/", params: { ...videoBase } },
+    { path: "/aweme/v1/web/general/search/single/", params: { ...generalBase } },
   ];
   let lastError: unknown;
   for (const attempt of attempts) {
     try {
       const data = await apiGet(attempt.path, attempt.params, cookies, context, `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=video`);
       const posts = collectSearchPosts(data);
-      const code = data?.status_code ?? 0;
-      if ((numeric(code) ?? 0) > 0 && !posts.length) throw new Error(`抖音搜索接口返回错误：${str(data?.status_msg || code)}`);
+      if (!posts.length) {
+        const msg = str(data?.status_msg || data?.message);
+        const code = data?.status_code ?? 0;
+        if (msg || (numeric(code) ?? 0) !== 0) throw new Error(`抖音视频搜索失败：${msg || code}`);
+      }
       if (posts.length) {
         const hasMore = data.has_more === 1 && posts.length > 0;
+        const sid = str(asObj(data.log_pb)?.impr_id);
         return {
           items: posts.map((post) => ({ type: "post", post } as TimelineItemV1)),
-          olderCursor: hasMore ? String(offset + posts.length) : undefined, endReached: !hasMore,
+          olderCursor: hasMore ? `${offset + posts.length}|${sid}` : undefined, endReached: !hasMore,
         };
       }
     } catch (e) { lastError = e; }
